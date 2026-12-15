@@ -80,8 +80,8 @@ function appendBeveledThicknessEdge(
   if (dot3(perp, sub3(pOpp, f0)) > 0) {
     perp = vec3(-perp.x, -perp.y, -perp.z);
   }
-  const bevelW = localThickness * 0.26;
-  const bevelD = localThickness * 0.22;
+  const bevelW = localThickness * 0.14;
+  const bevelD = localThickness * 0.16;
   const m0 = vec3(
     f0.x + perp.x * bevelW - n0.x * bevelD,
     f0.y + perp.y * bevelW - n0.y * bevelD,

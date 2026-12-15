@@ -1083,6 +1083,40 @@ input[type='range']:focus-visible::-moz-range-thumb,
   text-overflow: ellipsis;
 }
 
+.ui-spin {
+  animation: ui-spin-anim 0.9s linear infinite;
+}
+
+@keyframes ui-spin-anim {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.export-toast {
+  position: fixed;
+  top: calc(56px + env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 60;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.export-toast.is-error {
+  border-color: rgba(224, 108, 117, 0.55);
+  color: #f6b8be;
+}
+
 /* ==========================================================================
    Mobile Safari & Responsive Studio Layout (< 768px)
    ========================================================================== */
@@ -1320,6 +1354,10 @@ input[type='range']:focus-visible::-moz-range-thumb,
 
   .sidebar-sections > .section[data-active='true'] {
     display: flex;
+  }
+
+  .sidebar-sections > .section > .section-title {
+    display: none;
   }
 
   select,

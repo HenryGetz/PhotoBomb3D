@@ -42,6 +42,8 @@ export const MINECRAFT_TO_PHOTOBOMB_FACE: Record<MinecraftDirection, CubeFaceId>
 export const PLAINS_BIOME_TINT: readonly [number, number, number] = [124, 189, 107];
 export const SLIME_BACKING_RGB: readonly [number, number, number] = [88, 168, 68];
 export const HONEY_BACKING_RGB: readonly [number, number, number] = [218, 148, 42];
+export const LEAVES_BACKING_RGB: readonly [number, number, number] = [28, 52, 22];
+export const CHERRY_LEAVES_BACKING_RGB: readonly [number, number, number] = [66, 36, 52];
 export const GENERIC_TRANSLUCENT_BACKING_RGB: readonly [number, number, number] = [230, 238, 246];
 
 export interface MinecraftModelFaceElement {
@@ -159,9 +161,17 @@ const GRAYSCALE_BIOME_TINT_TEXTURES = new Set([
   'leaves_big_oak',
 ]);
 
+const NON_BIOME_TINT_LEAVES = new Set([
+  'cherry_leaves',
+  'azalea_leaves',
+  'flowering_azalea_leaves',
+  'pale_oak_leaves',
+]);
+
 export function shouldApplyBiomeTint(textureName: string, tintindex?: number): boolean {
-  if (typeof tintindex === 'number' && tintindex >= 0) return true;
   const clean = normalizeTexturePath(textureName);
+  if (NON_BIOME_TINT_LEAVES.has(clean)) return false;
+  if (typeof tintindex === 'number' && tintindex >= 0) return true;
   return GRAYSCALE_BIOME_TINT_TEXTURES.has(clean);
 }
 
@@ -173,6 +183,8 @@ export function getThematicBackingColor(
   const lower = blockId.toLowerCase();
   if (lower.includes('slime')) return SLIME_BACKING_RGB;
   if (lower.includes('honey')) return HONEY_BACKING_RGB;
+  if (lower.includes('cherry_leaves')) return CHERRY_LEAVES_BACKING_RGB;
+  if (lower.includes('leaves')) return LEAVES_BACKING_RGB;
   return GENERIC_TRANSLUCENT_BACKING_RGB;
 }
 
@@ -936,6 +948,21 @@ export const FEATURED_MINECRAFT_BLOCKS: readonly FeaturedMinecraftBlock[] = [
       '1.8.9': 'slime',
     },
   },
+  {
+    key: 'diamond_ore',
+    name: 'Diamond Ore',
+    minVersion: '1.8.9',
+    models: {
+      '1.21.4': 'diamond_ore',
+      '1.12.2': 'diamond_ore',
+      '1.8.9': 'diamond_ore',
+    },
+    previewTextures: {
+      '1.21.4': 'diamond_ore',
+      '1.12.2': 'diamond_ore',
+      '1.8.9': 'diamond_ore',
+    },
+  },
 ];
 
 const UPPERCASE_WORDS = new Set(['tnt']);
@@ -991,7 +1018,7 @@ const ABSTRACT_OR_TEMPLATE_MODELS = new Set([
 ]);
 
 const NON_CUBIC_ID_PATTERN =
-  /(_stage\d*|button|fence|wall|stairs|slab|door|trapdoor|carpet|pressure_plate|rail|pane|sign|banner|bed|candle|torch|^(?:soul_)?lantern(?:_hanging)?$|potted_|stem|crop|sapling|flower|coral|fan|azalea|anvil|cauldron|hopper|brewing|lectern|composter|grindstone|stonecutter|bell|campfire|chain$|end_rod|lightning_rod|amethyst|cluster|bud|dripleaf|scaffolding|ladder|vine|lichen|_slot_|inner_faces|inventory|tripwire|lever|repeater|comparator|daylight|cake|farmland|_path$|snow_height|layer|bar$|bars_|_post|_side$|_ns$|_ne$|_nw$|_se$|_sw$|_ew$|_top$|_bottom$|_cap$|_noside|_alt$|_mirrored$|_horizontal$|_vertical$|_uv_locked|_(x|y|z)$)/i;
+  /^(?:beacon|conduit|vault)$|(?:^|_)spawner$|(_stage\d*|button|fence|wall|stairs|slab|door|trapdoor|carpet|pressure_plate|rail|pane|sign|banner|bed|candle|torch|^(?:soul_)?lantern(?:_hanging)?$|potted_|stem|crop|sapling|flower|coral|fan|azalea|anvil|cauldron|hopper|brewing|lectern|composter|grindstone|stonecutter|bell|campfire|chain$|end_rod|lightning_rod|amethyst|cluster|bud|dripleaf|scaffolding|ladder|vine|lichen|_slot_|inner_faces|inventory|tripwire|lever|repeater|comparator|daylight|cake|farmland|_path$|snow_height|layer|bar$|bars_|_post|_side$|_ns$|_ne$|_nw$|_se$|_sw$|_ew$|_top$|_bottom$|_cap$|_noside|_alt$|_mirrored$|_horizontal$|_vertical$|_uv_locked|_(x|y|z)$)/i;
 
 const CUBIC_PARENTS = new Set([
   'cube',
@@ -1313,17 +1340,23 @@ async function loadTextureRgbaBrowser(url: string): Promise<RgbaBuffer> {
     el.onerror = () => reject(new Error(`Failed to load Minecraft texture: ${url}`));
     el.src = url;
   });
+  const isAnimatedStrip =
+    img.naturalWidth > 0 &&
+    img.naturalHeight > img.naturalWidth &&
+    img.naturalHeight % img.naturalWidth === 0;
+  const frameWidth = img.naturalWidth;
+  const frameHeight = isAnimatedStrip ? img.naturalWidth : img.naturalHeight;
   const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
+  canvas.width = frameWidth;
+  canvas.height = frameHeight;
   try {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Unable to acquire 2D canvas context');
-    ctx.drawImage(img, 0, 0);
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+    const imageData = ctx.getImageData(0, 0, frameWidth, frameHeight);
     return {
-      width: canvas.width,
-      height: canvas.height,
+      width: frameWidth,
+      height: frameHeight,
       data: new Uint8ClampedArray(imageData.data),
     };
   } finally {

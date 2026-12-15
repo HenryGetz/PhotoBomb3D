@@ -70,16 +70,9 @@ export function buildVectorCreaseSvg(
     return [+(mu * sizePx).toFixed(2), +((1 - v) * sizePx).toFixed(2)];
   };
 
-  if (options.style === 'none') {
-    lines.push(
-      `  <rect x="0.5" y="0.5" width="${sizePx - 1}" height="${sizePx - 1}" fill="none" stroke="#18181b" stroke-width="${Math.max(1, sizePx / 600)}" />`,
-    );
-  } else if (options.style === 'ticks') {
+  if (options.style === 'ticks') {
     const tickLen = +(sizePx * 0.025).toFixed(2);
     const sw = Math.max(1.2, sizePx / 600);
-    lines.push(
-      `  <rect x="0.5" y="0.5" width="${sizePx - 1}" height="${sizePx - 1}" fill="none" stroke="#18181b" stroke-width="${sw}" />`,
-    );
     lines.push(`  <g stroke="#18181b" stroke-opacity="${options.opacity}" stroke-width="${sw}">`);
     for (let i = 1; i <= 7; i++) {
       const f = +(i * 0.125 * sizePx).toFixed(2);
@@ -89,10 +82,11 @@ export function buildVectorCreaseSvg(
       lines.push(`    <line x1="${sizePx}" y1="${f}" x2="${sizePx - tickLen}" y2="${f}" />`);
     }
     lines.push('  </g>');
-  } else {
+  } else if (options.style !== 'none') {
     const baseStroke = Math.max(1.0, sizePx / 650);
     const scaleDash = sizePx / 500;
     for (const cr of WATERBOMB_GRAPH.creases) {
+      if (cr.category === 'boundary') continue;
       const [x1, y1] = mapPt(cr.a.x, cr.a.y);
       const [x2, y2] = mapPt(cr.b.x, cr.b.y);
       const st = getCreaseStrokeStyle(cr.category, options.style, !!options.mirrorHorizontal);
@@ -103,9 +97,8 @@ export function buildVectorCreaseSvg(
         st.dashArray.length > 0
           ? ` stroke-dasharray="${st.dashArray.map((d) => +(d * scaleDash).toFixed(2)).join(' ')}"`
           : '';
-      const alpha = cr.category === 'boundary' ? 1 : options.opacity;
       lines.push(
-        `  <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgb(${r},${g},${b})" stroke-opacity="${alpha}" stroke-width="${+(baseStroke * st.widthFactor).toFixed(2)}"${dashAttr} />`,
+        `  <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgb(${r},${g},${b})" stroke-opacity="${options.opacity}" stroke-width="${+(baseStroke * st.widthFactor).toFixed(2)}"${dashAttr} />`,
       );
     }
   }
@@ -114,9 +107,43 @@ export function buildVectorCreaseSvg(
   return lines.join('\n');
 }
 
+export interface CropMarkSegment {
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+}
+
+/**
+ * Generates 8 exterior corner crop-mark hairline segments placed strictly outside the printable
+ * square [squareX, squareX + squareSize] x [squareY, squareY + squareSize].
+ */
+export function buildExteriorCornerCropMarks(
+  squareX: number,
+  squareY: number,
+  squareSize: number,
+  gap: number,
+  tickLength: number,
+): readonly CropMarkSegment[] {
+  const x0 = squareX;
+  const x1 = squareX + squareSize;
+  const y0 = squareY;
+  const y1 = squareY + squareSize;
+  return [
+    { x1: x0 - gap - tickLength, y1: y0, x2: x0 - gap, y2: y0 },
+    { x1: x0, y1: y0 - gap - tickLength, x2: x0, y2: y0 - gap },
+    { x1: x1 + gap, y1: y0, x2: x1 + gap + tickLength, y2: y0 },
+    { x1: x1, y1: y0 - gap - tickLength, x2: x1, y2: y0 - gap },
+    { x1: x0 - gap - tickLength, y1: y1, x2: x0 - gap, y2: y1 },
+    { x1: x0, y1: y1 + gap, x2: x0, y2: y1 + gap + tickLength },
+    { x1: x1 + gap, y1: y1, x2: x1 + gap + tickLength, y2: y1 },
+    { x1: x1, y1: y1 + gap, x2: x1, y2: y1 + gap + tickLength },
+  ];
+}
+
 export function getFilteredCreases(style: CreaseGuideStyle): readonly CreaseSegment[] {
   if (style === 'none' || style === 'ticks') {
-    return WATERBOMB_GRAPH.creases.filter((c) => c.category === 'boundary');
+    return [];
   }
-  return WATERBOMB_GRAPH.creases;
+  return WATERBOMB_GRAPH.creases.filter((c) => c.category !== 'boundary');
 }

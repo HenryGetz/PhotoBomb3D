@@ -22,6 +22,7 @@ import {
   normalizeMinecraftTextureFrame,
   resolveModelTextures,
   resolveTextureVariable,
+  shouldApplyBiomeTint,
   type MinecraftBlockModel,
 } from '../../src/presets/index.ts';
 
@@ -645,8 +646,8 @@ describe('Minecraft CDN Paths, Model Inheritance & Texture Compositing', () => {
     expect(cropped.data[(15 * 16 + 0) * 4]).toBe(200);
   });
 
-  it('provides accurate version availability for all 11 featured blocks and cubic catalog filters', () => {
-    expect(FEATURED_MINECRAFT_BLOCKS).toHaveLength(11);
+  it('provides accurate version availability for all 12 featured blocks and cubic catalog filters', () => {
+    expect(FEATURED_MINECRAFT_BLOCKS).toHaveLength(12);
     const byKey = new Map(FEATURED_MINECRAFT_BLOCKS.map((b) => [b.key, b]));
 
     expect(byKey.get('observer')?.models['1.21.4']).toBe('observer');
@@ -663,17 +664,30 @@ describe('Minecraft CDN Paths, Model Inheritance & Texture Compositing', () => {
     expect(byKey.get('jack_o_lantern')?.models['1.8.9']).toBe('lit_pumpkin');
     expect(byKey.get('enchanting_table')?.models['1.12.2']).toBe('enchanting_table_base');
     expect(byKey.get('slime_block')?.models['1.8.9']).toBe('slime');
+    expect(byKey.get('diamond_ore')?.models['1.21.4']).toBe('diamond_ore');
 
     expect(formatMinecraftBlockName('jack_o_lantern')).toBe("Jack o'Lantern");
     expect(formatMinecraftBlockName('tnt')).toBe('TNT');
 
-    // Catalog cubic filter keeps full blocks (including jack_o_lantern & sea_lantern) and rejects non-cubes
+    // Biome green tint applies to grayscale leaves, but never pink/flowering cherry or azalea leaves
+    expect(shouldApplyBiomeTint('acacia_leaves', 0)).toBe(true);
+    expect(shouldApplyBiomeTint('oak_leaves')).toBe(true);
+    expect(shouldApplyBiomeTint('cherry_leaves', 0)).toBe(false);
+    expect(shouldApplyBiomeTint('azalea_leaves', 0)).toBe(false);
+
+    // Catalog cubic filter keeps full blocks (including jack_o_lantern & sea_lantern) and rejects hollow/non-cubes
     expect(isCubicCatalogModel('jack_o_lantern', { parent: 'minecraft:block/orientable' })).toBe(true);
     expect(isCubicCatalogModel('sea_lantern', { parent: 'minecraft:block/cube_all' })).toBe(true);
     expect(isCubicCatalogModel('red_mushroom_block', { parent: 'minecraft:block/template_single_face' })).toBe(true);
     expect(isCubicCatalogModel('white_glazed_terracotta', { parent: 'minecraft:block/template_glazed_terracotta' })).toBe(true);
     expect(isCubicCatalogModel('enchanting_table', { parent: 'block/block', elements: [{ from: [0, 0, 0], to: [16, 12, 16] }] })).toBe(true);
 
+    expect(isCubicCatalogModel('beacon', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('spawner', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('mob_spawner', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('trial_spawner', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('vault', { parent: 'minecraft:block/template_vault' })).toBe(false);
+    expect(isCubicCatalogModel('conduit', { parent: 'minecraft:block/cube_all' })).toBe(false);
     expect(isCubicCatalogModel('lantern', { parent: 'block/template_lantern' })).toBe(false);
     expect(isCubicCatalogModel('oak_stairs', { parent: 'minecraft:block/stairs' })).toBe(false);
     expect(isCubicCatalogModel('oak_slab', { parent: 'minecraft:block/slab' })).toBe(false);

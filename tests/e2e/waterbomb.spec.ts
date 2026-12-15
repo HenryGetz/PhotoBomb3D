@@ -832,10 +832,10 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByRole('button', { name: 'Front', exact: true }).click();
     await page.getByRole('button', { name: '3D Cube', exact: true }).click();
 
-    // 3. Minecraft Version & Block Selector modal (11 Featured Blocks, 1.21.4 vs 1.12.2, search & load)
+    // 3. Minecraft Version & Block Selector modal (12 Featured Blocks, hidden Featured on search, command_block sprite crop, leaf tint)
     await page.getByTestId('btn-browse-minecraft').click();
     await expect(page.getByTestId('mc-featured-grid')).toBeVisible();
-    await expect(page.getByTestId('mc-featured-grid').locator('button')).toHaveCount(11);
+    await expect(page.getByTestId('mc-featured-grid').locator('button')).toHaveCount(12);
     await page.waitForTimeout(350);
     await page.screenshot({ path: 'output/e2e-minecraft-modal.png' });
 
@@ -843,35 +843,104 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.waitForTimeout(160);
     await page.getByTestId('mc-block-search').fill('tnt');
     await page.waitForTimeout(120);
-    await page.getByTestId('mc-featured-grid').getByRole('button', { name: /TNT/i }).click();
+    await expect(page.getByTestId('mc-featured-grid')).toHaveCount(0);
+    await page.getByTestId('mc-block-tnt').click();
     await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
       timeout: 25000,
     });
     await page.waitForFunction(() => {
-      const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
-      return !!st && !st.isBaking && st.activeMinecraftBlock?.id === 'tnt';
+      const st2 = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st2 && st2.activeMinecraftBlock?.id === 'tnt';
     });
-    bakeSeq = await page.evaluate(
-      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
-    );
+    bakeSeq = await waitNextBake(page, bakeSeq);
     st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
     expect(st.activeMinecraftBlock?.id).toBe('tnt');
     expect(st.activeMinecraftBlock?.version).toBe('1.12.2');
     expect(st.samplingMode).toBe('pixel');
     await page.screenshot({ path: 'output/e2e-minecraft-3d.png' });
 
-    // 4. 300 DPI PDF Export check on both pixel art (TNT) and smooth artwork (D6 Die)
+    // Also test command_block vertical strip sprite cropping & acacia_leaves green foliage tint on 1.21.4
+    await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-version-1.21.4').click();
+    await page.waitForTimeout(160);
+    await page.getByTestId('mc-block-search').fill('command');
+    await page.waitForTimeout(140);
+    await expect(page.getByTestId('mc-featured-grid')).toHaveCount(0);
+    await expect(page.getByTestId('mc-block-beacon')).toHaveCount(0);
+    await page.screenshot({ path: 'output/e2e-minecraft-command-search.png' });
+    await page.getByTestId('mc-block-command_block').click();
+    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+      timeout: 25000,
+    });
+    await page.waitForFunction(() => {
+      const st2 = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st2 && st2.activeMinecraftBlock?.id === 'command_block';
+    });
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.screenshot({ path: 'output/e2e-command-block-3d.png' });
+
+    // Load acacia_leaves and verify green biome foliage tint (not un-tinted greyscale)
+    await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-block-search').fill('acacia_leaves');
+    await page.waitForTimeout(120);
+    await page.getByTestId('mc-block-acacia_leaves').click();
+    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+      timeout: 25000,
+    });
+    await page.waitForFunction(() => {
+      const st3 = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st3 && st3.activeMinecraftBlock?.id === 'acacia_leaves';
+    });
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    const leavesStats = await computeWebGLFaceStats(page, 64, 4);
+    expect(leavesStats.top!.meanG).toBeGreaterThan(leavesStats.top!.meanR + 12);
+    expect(leavesStats.top!.meanG).toBeGreaterThan(leavesStats.top!.meanB + 12);
+    await page.screenshot({ path: 'output/e2e-acacia-leaves-3d.png' });
+
+    // Load dark obsidian block and screenshot 3D rim separation on dark backdrop
+    await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-block-search').fill('obsidian');
+    await page.waitForTimeout(120);
+    await page.getByTestId('mc-block-obsidian').click();
+    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+      timeout: 25000,
+    });
+    await page.waitForFunction(() => {
+      const st4 = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st4 && st4.activeMinecraftBlock?.id === 'obsidian';
+    });
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.screenshot({ path: 'output/e2e-obsidian-3d.png' });
+
+    // 4. 300 DPI PDF Export check on both pixel art (obsidian/command) and smooth artwork (D6 Die)
+    const fs = await import('node:fs');
+    const pixelExportStart = Date.now();
     const pixelPdfPromise = page.waitForEvent('download');
     await page.getByTestId('btn-export-pdf').click();
+    await expect(page.getByTestId('btn-export-pdf')).toContainText(/Preparing PDF|Saved/);
     const pixelPdf = await pixelPdfPromise;
+    const pixelExportMs = Date.now() - pixelExportStart;
     expect(pixelPdf.suggestedFilename()).toMatch(/^photobomb3d-letter-\d+dpi\.pdf$/);
+    await pixelPdf.saveAs('output/e2e-pixel-export.pdf');
+    expect(fs.statSync('output/e2e-pixel-export.pdf').size).toBeLessThan(1_200_000);
+    expect(pixelExportMs).toBeLessThan(10_000);
 
-    await page.getByLabel('Load sample').selectOption('classic_d6_die');
+    await page.getByLabel('Load sample').selectOption('dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
+    const smoothExportStart = Date.now();
     const smoothPdfPromise = page.waitForEvent('download');
     await page.getByTestId('btn-export-pdf').click();
     const smoothPdf = await smoothPdfPromise;
+    const smoothExportMs = Date.now() - smoothExportStart;
     expect(smoothPdf.suggestedFilename()).toMatch(/^photobomb3d-letter-\d+dpi\.pdf$/);
+    await smoothPdf.saveAs('output/e2e-smooth-export.pdf');
+    const smoothPdfSize = fs.statSync('output/e2e-smooth-export.pdf').size;
+    expect(smoothPdfSize).toBeLessThan(950_000);
+    expect(smoothPdfSize).toBeGreaterThan(40_000);
+    expect(smoothExportMs).toBeLessThan(10_000);
+    console.log(
+      `[E2E PDF] pixel=${Math.round(fs.statSync('output/e2e-pixel-export.pdf').size / 1024)}KB (${pixelExportMs}ms), smooth=${Math.round(smoothPdfSize / 1024)}KB (${smoothExportMs}ms)`,
+    );
 
     expect(errors).toEqual([]);
   });
@@ -969,6 +1038,13 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(layoutMetrics.printRect.width).toBeGreaterThan(40);
       expect(layoutMetrics.mainTop).toBeLessThan(layoutMetrics.sidebarTop);
       expect(layoutMetrics.tabHeight).toBeGreaterThanOrEqual(40);
+      await expect(page.getByTestId('fold-caption')).toContainText('Pinch to zoom');
+      await expect(page.getByTestId('artwork-dropzone')).toContainText('Tap to choose from Photos or Files');
+      const mobileSectionTitleHidden = await page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>('.sidebar-sections > .section[data-active="true"] > .section-title');
+        return el ? getComputedStyle(el).display === 'none' : false;
+      });
+      expect(mobileSectionTitleHidden).toBe(true);
 
       await page.screenshot({ path: 'output/e2e-mobile-3d.png' });
 

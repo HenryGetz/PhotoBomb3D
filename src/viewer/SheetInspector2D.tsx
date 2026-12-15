@@ -12,6 +12,7 @@ import type {
   SamplingMode,
 } from '../baker/index.ts';
 import {
+  buildExteriorCornerCropMarks,
   computePrintLayout,
   getCreaseStrokeStyle,
   type CreaseGuideStyle,
@@ -82,7 +83,7 @@ const SHEET_ZONE_ANCHORS: readonly ZoneLabelAnchor[] = [
 ];
 
 const FOLDING_STEPS: readonly string[] = [
-  '1. Cut out the outer square cleanly along the solid black border.',
+  '1. Cut out the outer square cleanly using the corner crop marks.',
   '2. Pre-crease both long diagonals (colored side OUT), unfold, then collapse horizontal midline inward into a 4-flap triangle (Waterbomb Base).',
   '3. Fold all 4 outer base corners up to the top apex along the long-dashed lines to form a diamond.',
   '4. Fold all 4 left/right diamond points inward to the vertical centerline along the dot-dashed lines.',
@@ -214,6 +215,36 @@ function drawSeamSlitOverlay(
   ctx.restore();
 }
 
+function drawExteriorCropMarks2D(
+  ctx: CanvasRenderingContext2D,
+  layout: PrintLayoutSpec,
+  sqX: number,
+  sqTopY: number,
+  sqSize: number,
+): void {
+  const ptScale = sqSize / layout.squarePts;
+  const ptPerMm = 72 / 25.4;
+  const gapPts = Math.min(1.5 * ptPerMm, Math.max(2, layout.marginPts * 0.25));
+  const tickLenPts = Math.min(3.5 * ptPerMm, Math.max(4, layout.marginPts * 0.55));
+  const marks = buildExteriorCornerCropMarks(
+    sqX,
+    sqTopY,
+    sqSize,
+    gapPts * ptScale,
+    tickLenPts * ptScale,
+  );
+  ctx.save();
+  ctx.strokeStyle = 'rgba(158, 163, 173, 0.9)';
+  ctx.lineWidth = Math.max(1, 0.55 * ptScale);
+  ctx.beginPath();
+  for (const m of marks) {
+    ctx.moveTo(m.x1, m.y1);
+    ctx.lineTo(m.x2, m.y2);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawVectorCreases(
   ctx: CanvasRenderingContext2D,
   layout: PrintLayoutSpec,
@@ -226,23 +257,16 @@ function drawVectorCreases(
 ): void {
   const ptScale = sqSize / layout.squarePts;
 
+  drawExteriorCropMarks2D(ctx, layout, sqX, sqTopY, sqSize);
+
   if (style === 'none') {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(24, 24, 27, 0.85)';
-    ctx.lineWidth = Math.max(1, 0.75 * ptScale);
-    ctx.strokeRect(sqX, sqTopY, sqSize, sqSize);
-    ctx.restore();
     return;
   }
 
   if (style === 'ticks') {
     const tickOut = 8 * ptScale;
     ctx.save();
-    ctx.strokeStyle = 'rgb(26, 26, 31)';
-    ctx.lineWidth = Math.max(1, 0.8 * ptScale);
-    ctx.strokeRect(sqX, sqTopY, sqSize, sqSize);
-
-    ctx.strokeStyle = `rgba(38, 38, 46, ${opacity})`;
+    ctx.strokeStyle = `rgba(90, 95, 108, ${opacity})`;
     ctx.lineWidth = Math.max(1, 0.65 * ptScale);
     for (let i = 1; i <= 7; i++) {
       const f = i * 0.125 * sqSize;
@@ -266,6 +290,7 @@ function drawVectorCreases(
   }
 
   for (const cr of WATERBOMB_GRAPH.creases) {
+    if (cr.category === 'boundary') continue;
     const ux1 = mirrorHorizontal ? 1 - cr.a.x : cr.a.x;
     const ux2 = mirrorHorizontal ? 1 - cr.b.x : cr.b.x;
     const st = getCreaseStrokeStyle(cr.category, style, mirrorHorizontal);
@@ -276,7 +301,7 @@ function drawVectorCreases(
     const r = Math.round(st.colorRgb[0] * 255);
     const g = Math.round(st.colorRgb[1] * 255);
     const b = Math.round(st.colorRgb[2] * 255);
-    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${cr.category === 'boundary' ? 1 : opacity})`;
+    ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${opacity})`;
     ctx.lineWidth = Math.max(1, 0.85 * st.widthFactor * ptScale);
     ctx.setLineDash(st.dashArray.map((d) => d * ptScale));
     ctx.stroke();
@@ -556,14 +581,11 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
 
   const squareLeftPct = (resolvedLayout.squareX / resolvedLayout.pageWidthPts) * 100;
   const squareWidthPct = (resolvedLayout.squarePts / resolvedLayout.pageWidthPts) * 100;
-  const squareBottomFromBottomPct =
-    ((resolvedLayout.squareY + resolvedLayout.squarePts) / resolvedLayout.pageHeightPts) * 100;
   const squareBottomFromTopPct =
     ((resolvedLayout.pageHeightPts - resolvedLayout.squareY) / resolvedLayout.pageHeightPts) * 100;
   const marginBottomPct = (resolvedLayout.marginPts / resolvedLayout.pageHeightPts) * 100;
 
   const summaryText = formatDimensionsSummary(resolvedLayout, dpi);
-  const showHeaderOnPage = isBackGuide || includeFooterInstructions;
   const showFooterOnPage = isBackGuide || includeFooterInstructions;
 
   return (
@@ -580,29 +602,6 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
             >
               <canvas ref={canvasRef} className="sheet-paper-canvas" />
 
-              {showHeaderOnPage && (
-                <div
-                  className="sheet-paper-header"
-                  style={{
-                    left: `${squareLeftPct}%`,
-                    width: `${squareWidthPct}%`,
-                    bottom: `${squareBottomFromBottomPct}%`,
-                    paddingBottom: `${Math.max(3, 7 * pageScale)}px`,
-                  }}
-                >
-                  <div
-                    className="sheet-paper-title"
-                    style={{
-                      fontSize: `${(isBackGuide ? 8.8 : 11) * pageScale}px`,
-                    }}
-                  >
-                    {isBackGuide
-                      ? 'DUPLEX BACK-SIDE FOLD GUIDE (PAGE 2 — Horizontally Mirrored; Print 2-Sided Flip on Long Edge)'
-                      : sheetTitle}
-                  </div>
-                </div>
-              )}
-
               {showFooterOnPage && (
                 <div
                   className="sheet-paper-footer"
@@ -611,55 +610,68 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
                     width: `${squareWidthPct}%`,
                     top: `${squareBottomFromTopPct}%`,
                     bottom: `${Math.max(1.2, marginBottomPct * 0.55)}%`,
-                    paddingTop: `${Math.max(4, 9 * pageScale)}px`,
+                    paddingTop: `${Math.max(5, 11 * pageScale)}px`,
                     gap: `${Math.max(2, 4 * pageScale)}px`,
                   }}
                 >
                   {isBackGuide ? (
-                    <div
-                      className="sheet-paper-polarity"
-                      data-testid="sheet-back-polarity-legend"
-                      style={{
-                        fontSize: `${7.3 * pageScale}px`,
-                        gap: `${Math.max(4, 8 * pageScale)}px`,
-                      }}
-                    >
-                      <span style={{ fontWeight: 700, color: '#1f242d' }}>
-                        Back-Side Polarity Legend:
-                      </span>
-                      <span
-                        className="sheet-polarity-item"
-                        style={{ gap: `${Math.max(3, 5 * pageScale)}px` }}
+                    <>
+                      <div
+                        className="sheet-paper-title"
+                        style={{
+                          fontSize: `${8.6 * pageScale}px`,
+                        }}
                       >
-                        <span
-                          className="sheet-polarity-swatch-solid"
-                          style={{
-                            width: `${Math.max(8, 14 * pageScale)}px`,
-                            height: `${Math.max(1.5, 2 * pageScale)}px`,
-                          }}
-                        />
-                        <span>Orange Solid = Valley from Back (Mountain from Printed Front)</span>
-                      </span>
-                      <span
-                        className="sheet-polarity-item"
-                        style={{ gap: `${Math.max(3, 5 * pageScale)}px` }}
+                        DUPLEX BACK-SIDE FOLD GUIDE (PAGE 2 — Horizontally Mirrored; Print 2-Sided Flip on Long Edge)
+                      </div>
+                      <div
+                        className="sheet-paper-polarity"
+                        data-testid="sheet-back-polarity-legend"
+                        style={{
+                          fontSize: `${7.3 * pageScale}px`,
+                          gap: `${Math.max(4, 8 * pageScale)}px`,
+                        }}
                       >
+                        <span style={{ fontWeight: 700, color: '#1f242d' }}>
+                          Back-Side Polarity Legend:
+                        </span>
                         <span
-                          className="sheet-polarity-swatch-dashed"
-                          style={{
-                            width: `${Math.max(8, 14 * pageScale)}px`,
-                            borderTopWidth: `${Math.max(1.5, 2 * pageScale)}px`,
-                          }}
-                        />
-                        <span>Blue Dashed = Mountain from Back (Valley from Printed Front)</span>
-                      </span>
-                    </div>
+                          className="sheet-polarity-item"
+                          style={{ gap: `${Math.max(3, 5 * pageScale)}px` }}
+                        >
+                          <span
+                            className="sheet-polarity-swatch-solid"
+                            style={{
+                              width: `${Math.max(8, 14 * pageScale)}px`,
+                              height: `${Math.max(1.5, 2 * pageScale)}px`,
+                            }}
+                          />
+                          <span>Orange Solid = Valley from Back (Mountain from Printed Front)</span>
+                        </span>
+                        <span
+                          className="sheet-polarity-item"
+                          style={{ gap: `${Math.max(3, 5 * pageScale)}px` }}
+                        >
+                          <span
+                            className="sheet-polarity-swatch-dashed"
+                            style={{
+                              width: `${Math.max(8, 14 * pageScale)}px`,
+                              borderTopWidth: `${Math.max(1.5, 2 * pageScale)}px`,
+                            }}
+                          />
+                          <span>Blue Dashed = Mountain from Back (Valley from Printed Front)</span>
+                        </span>
+                      </div>
+                    </>
                   ) : (
                     <>
                       <div
                         className="sheet-paper-dims"
                         style={{ fontSize: `${8.0 * pageScale}px` }}
                       >
+                        {sheetTitle && sheetTitle !== 'PhotoBomb3D — Print & Fold Sheet'
+                          ? `${sheetTitle} \u00A0|\u00A0 `
+                          : ''}
                         Sheet: {resolvedLayout.sheetIn.toFixed(2)} in (
                         {resolvedLayout.sheetMm.toFixed(1)} mm) &nbsp;|&nbsp; Cube Edge s = L/4:{' '}
                         {resolvedLayout.cubeEdgeIn.toFixed(2)} in (

@@ -91,10 +91,11 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
 
-  // Focus search input subtly on desktop open without stealing mobile keyboard scroll
+  // Reset prior search/error and focus search input subtly on desktop open
   useEffect(() => {
     if (!isOpen) return;
     setLoadError(null);
+    setSearchQuery('');
     if (typeof window !== 'undefined' && window.innerWidth >= 768) {
       const id = window.setTimeout(() => searchInputRef.current?.focus(), 30);
       return () => window.clearTimeout(id);
@@ -209,7 +210,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
               Minecraft Block Library
             </h2>
             <span className="mc-modal-subtitle">
-              Zero-backend jsDelivr texture &amp; model resolver
+              Pick any block to wrap and print
             </span>
           </div>
 
@@ -306,62 +307,64 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
         )}
 
         <div className="mc-modal-body">
-          <section className="mc-section" aria-labelledby="mc-featured-heading">
-            <div className="mc-section-header">
-              <h3 id="mc-featured-heading" className="mc-section-title">
-                Featured Blocks
-              </h3>
-              <span className="mc-section-meta">
-                {FEATURED_MINECRAFT_BLOCKS.length} signature cubes
-              </span>
-            </div>
+          {normalizedQuery.length === 0 && (
+            <section className="mc-section" aria-labelledby="mc-featured-heading">
+              <div className="mc-section-header">
+                <h3 id="mc-featured-heading" className="mc-section-title">
+                  Featured Blocks
+                </h3>
+                <span className="mc-section-meta">
+                  {FEATURED_MINECRAFT_BLOCKS.length} signature cubes
+                </span>
+              </div>
 
-            <div className="mc-featured-grid" data-testid="mc-featured-grid">
-              {FEATURED_MINECRAFT_BLOCKS.map((item) => {
-                const modelId = item.models[selectedVersion];
-                const previewTex = item.previewTextures[selectedVersion];
-                const isUnavailable = modelId === null;
-                const isLoading = modelId !== null && loadingBlockId === modelId;
-                const isActive =
-                  modelId !== null && activeBlockId != null && activeBlockId === modelId;
+              <div className="mc-featured-grid" data-testid="mc-featured-grid">
+                {FEATURED_MINECRAFT_BLOCKS.map((item) => {
+                  const modelId = item.models[selectedVersion];
+                  const previewTex = item.previewTextures[selectedVersion];
+                  const isUnavailable = modelId === null;
+                  const isLoading = modelId !== null && loadingBlockId === modelId;
+                  const isActive =
+                    modelId !== null && activeBlockId != null && activeBlockId === modelId;
 
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    data-testid={`mc-featured-${item.key}`}
-                    disabled={isUnavailable || loadingBlockId !== null}
-                    className={`mc-tile ${isActive ? 'is-active' : ''} ${
-                      isUnavailable ? 'is-unavailable' : ''
-                    } ${isLoading ? 'is-loading' : ''}`}
-                    title={
-                      isUnavailable
-                        ? `${item.name} requires Minecraft ${item.minVersion}+`
-                        : `${item.name} (${modelId})`
-                    }
-                    onClick={() => {
-                      if (modelId) void handleChooseBlock(modelId, item.name);
-                    }}
-                  >
-                    <BlockThumb
-                      texture={previewTex}
-                      version={selectedVersion}
-                      alt={item.name}
-                      muted={isUnavailable}
-                    />
-                    <span className="mc-tile-label">{item.name}</span>
-                    {isUnavailable ? (
-                      <span className="mc-badge mc-badge--muted">{item.minVersion}+</span>
-                    ) : isLoading ? (
-                      <span className="mc-tile-status">
-                        <Loader2 size={12} className="mc-spin" />
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      data-testid={`mc-featured-${item.key}`}
+                      disabled={isUnavailable || loadingBlockId !== null}
+                      className={`mc-tile ${isActive ? 'is-active' : ''} ${
+                        isUnavailable ? 'is-unavailable' : ''
+                      } ${isLoading ? 'is-loading' : ''}`}
+                      title={
+                        isUnavailable
+                          ? `${item.name} requires Minecraft ${item.minVersion}+`
+                          : `${item.name} (${modelId})`
+                      }
+                      onClick={() => {
+                        if (modelId) void handleChooseBlock(modelId, item.name);
+                      }}
+                    >
+                      <BlockThumb
+                        texture={previewTex}
+                        version={selectedVersion}
+                        alt={item.name}
+                        muted={isUnavailable}
+                      />
+                      <span className="mc-tile-label">{item.name}</span>
+                      {isUnavailable ? (
+                        <span className="mc-badge mc-badge--muted">{item.minVersion}+</span>
+                      ) : isLoading ? (
+                        <span className="mc-tile-status">
+                          <Loader2 size={12} className="mc-spin" />
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           <section className="mc-section" aria-labelledby="mc-all-heading">
             <div className="mc-section-header">
@@ -376,29 +379,6 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
                     : `${catalog.length} blocks`}
               </span>
             </div>
-
-            {showExactIdAction && (
-              <button
-                type="button"
-                data-testid="mc-load-exact-id"
-                className="mc-exact-btn"
-                disabled={loadingBlockId !== null}
-                onClick={() =>
-                  void handleChooseBlock(
-                    normalizedExactId,
-                    formatMinecraftBlockName(normalizedExactId),
-                  )
-                }
-              >
-                <Box size={15} />
-                <span>
-                  Load exact block model ID: <code>{normalizedExactId}</code>
-                </span>
-                {loadingBlockId === normalizedExactId && (
-                  <Loader2 size={13} className="mc-spin" />
-                )}
-              </button>
-            )}
 
             {isLoadingCatalog ? (
               <div className="mc-status-box" data-testid="mc-catalog-loading">
@@ -426,7 +406,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
                 {filteredCatalog.length === 0 ? (
                   <div className="mc-empty-note">
                     No catalog entries matched &ldquo;{searchQuery.trim()}&rdquo;. Use the exact
-                    block model loader above to try any raw Minecraft model ID directly.
+                    block model loader below to try any raw Minecraft model ID directly.
                   </div>
                 ) : (
                   filteredCatalog.map((entry) => {
@@ -461,6 +441,29 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
                   })
                 )}
               </div>
+            )}
+
+            {showExactIdAction && (
+              <button
+                type="button"
+                data-testid="mc-load-exact-id"
+                className="mc-exact-btn"
+                disabled={loadingBlockId !== null}
+                onClick={() =>
+                  void handleChooseBlock(
+                    normalizedExactId,
+                    formatMinecraftBlockName(normalizedExactId),
+                  )
+                }
+              >
+                <Box size={15} />
+                <span>
+                  Load exact block model ID: <code>{normalizedExactId}</code>
+                </span>
+                {loadingBlockId === normalizedExactId && (
+                  <Loader2 size={13} className="mc-spin" />
+                )}
+              </button>
             )}
           </section>
         </div>

@@ -2,7 +2,11 @@
 import { PDFDocument, StandardFonts, rgb, type PDFPage } from 'pdf-lib';
 import type { SamplingMode } from '../baker/index.ts';
 import { WATERBOMB_GRAPH, type RgbaBuffer } from '../origami/index.ts';
-import { getCreaseStrokeStyle, type CreaseGuideStyle } from './creaseOverlay.ts';
+import {
+  buildExteriorCornerCropMarks,
+  getCreaseStrokeStyle,
+  type CreaseGuideStyle,
+} from './creaseOverlay.ts';
 
 export type PaperFormat = 'letter' | 'a4';
 
@@ -41,14 +45,14 @@ export function computePrintLayout(
   const pageWidthPts = paper === 'letter' ? 612 : 595.28;
   const pageHeightPts = paper === 'letter' ? 792 : 841.89;
   const marginPts = Math.max(6, marginMm * PT_PER_MM);
-  const footerPts = includeFooterInstructions ? 126 : 0;
-  const headerPts = includeFooterInstructions ? 28 : 0;
+  const footerPts = includeFooterInstructions ? 116 : 0;
 
   const availW = pageWidthPts - 2 * marginPts;
-  const availH = pageHeightPts - 2 * marginPts - footerPts - headerPts;
+  const availH = pageHeightPts - 2 * marginPts - footerPts;
   const squarePts = Math.max(72, Math.min(availW, availH));
   const squareX = (pageWidthPts - squarePts) * 0.5;
-  const squareY = marginPts + footerPts + (availH - squarePts) * 0.5;
+  // Flush against the top safe margin so unused paper height sits cleanly beneath the square.
+  const squareY = pageHeightPts - marginPts - squarePts;
 
   const sheetIn = squarePts / 72;
   const sheetMm = squarePts / PT_PER_MM;
@@ -68,6 +72,30 @@ export function computePrintLayout(
   };
 }
 
+function drawExteriorCropMarksOnPdfPage(
+  page: PDFPage,
+  layout: PrintLayoutSpec,
+): void {
+  const gap = Math.min(1.5 * PT_PER_MM, Math.max(2, layout.marginPts * 0.25));
+  const tickLen = Math.min(3.5 * PT_PER_MM, Math.max(4, layout.marginPts * 0.55));
+  const marks = buildExteriorCornerCropMarks(
+    layout.squareX,
+    layout.squareY,
+    layout.squarePts,
+    gap,
+    tickLen,
+  );
+  for (const m of marks) {
+    page.drawLine({
+      start: { x: m.x1, y: m.y1 },
+      end: { x: m.x2, y: m.y2 },
+      thickness: 0.55,
+      color: rgb(0.62, 0.64, 0.68),
+      opacity: 0.9,
+    });
+  }
+}
+
 function drawCreasesOnPdfPage(
   page: PDFPage,
   layout: PrintLayoutSpec,
@@ -77,39 +105,26 @@ function drawCreasesOnPdfPage(
 ): void {
   const { squareX, squareY, squarePts } = layout;
 
+  drawExteriorCropMarksOnPdfPage(page, layout);
+
   if (style === 'none') {
-    page.drawRectangle({
-      x: squareX,
-      y: squareY,
-      width: squarePts,
-      height: squarePts,
-      borderColor: rgb(0.1, 0.1, 0.12),
-      borderWidth: 0.75,
-    });
     return;
   }
 
   if (style === 'ticks') {
-    page.drawRectangle({
-      x: squareX,
-      y: squareY,
-      width: squarePts,
-      height: squarePts,
-      borderColor: rgb(0.1, 0.1, 0.12),
-      borderWidth: 0.8,
-    });
     const tickOut = 8;
     for (let i = 1; i <= 7; i++) {
       const f = i * 0.125 * squarePts;
-      page.drawLine({ start: { x: squareX + f, y: squareY }, end: { x: squareX + f, y: squareY - tickOut }, thickness: 0.65, color: rgb(0.15, 0.15, 0.18), opacity });
-      page.drawLine({ start: { x: squareX + f, y: squareY + squarePts }, end: { x: squareX + f, y: squareY + squarePts + tickOut }, thickness: 0.65, color: rgb(0.15, 0.15, 0.18), opacity });
-      page.drawLine({ start: { x: squareX, y: squareY + f }, end: { x: squareX - tickOut, y: squareY + f }, thickness: 0.65, color: rgb(0.15, 0.15, 0.18), opacity });
-      page.drawLine({ start: { x: squareX + squarePts, y: squareY + f }, end: { x: squareX + squarePts + tickOut, y: squareY + f }, thickness: 0.65, color: rgb(0.15, 0.15, 0.18), opacity });
+      page.drawLine({ start: { x: squareX + f, y: squareY }, end: { x: squareX + f, y: squareY - tickOut }, thickness: 0.65, color: rgb(0.35, 0.37, 0.42), opacity });
+      page.drawLine({ start: { x: squareX + f, y: squareY + squarePts }, end: { x: squareX + f, y: squareY + squarePts + tickOut }, thickness: 0.65, color: rgb(0.35, 0.37, 0.42), opacity });
+      page.drawLine({ start: { x: squareX, y: squareY + f }, end: { x: squareX - tickOut, y: squareY + f }, thickness: 0.65, color: rgb(0.35, 0.37, 0.42), opacity });
+      page.drawLine({ start: { x: squareX + squarePts, y: squareY + f }, end: { x: squareX + squarePts + tickOut, y: squareY + f }, thickness: 0.65, color: rgb(0.35, 0.37, 0.42), opacity });
     }
     return;
   }
 
   for (const cr of WATERBOMB_GRAPH.creases) {
+    if (cr.category === 'boundary') continue;
     const ux1 = mirrorHorizontal ? 1 - cr.a.x : cr.a.x;
     const ux2 = mirrorHorizontal ? 1 - cr.b.x : cr.b.x;
     const st = getCreaseStrokeStyle(cr.category, style, mirrorHorizontal);
@@ -118,14 +133,14 @@ function drawCreasesOnPdfPage(
       end: { x: squareX + ux2 * squarePts, y: squareY + cr.b.y * squarePts },
       thickness: 0.85 * st.widthFactor,
       color: rgb(st.colorRgb[0], st.colorRgb[1], st.colorRgb[2]),
-      opacity: cr.category === 'boundary' ? 1 : opacity,
+      opacity,
       dashArray: st.dashArray.length > 0 ? st.dashArray : undefined,
     });
   }
 }
 
 export async function generateWaterbombPdf(
-  sheetPngBytes: Uint8Array,
+  sheetImageBytes: Uint8Array,
   options: PdfExportOptions,
 ): Promise<{ pdfBytes: Uint8Array; layout: PrintLayoutSpec }> {
   const layout = computePrintLayout(
@@ -136,7 +151,9 @@ export async function generateWaterbombPdf(
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const img = await doc.embedPng(sheetPngBytes);
+  const isJpeg =
+    sheetImageBytes.length >= 2 && sheetImageBytes[0] === 0xff && sheetImageBytes[1] === 0xd8;
+  const img = isJpeg ? await doc.embedJpg(sheetImageBytes) : await doc.embedPng(sheetImageBytes);
 
   const page1 = doc.addPage([layout.pageWidthPts, layout.pageHeightPts]);
   page1.drawImage(img, {
@@ -155,31 +172,24 @@ export async function generateWaterbombPdf(
   );
 
   if (options.includeFooterInstructions) {
-    const title = options.title ?? 'PhotoBomb3D — Print & Fold Sheet';
-    page1.drawText(title, {
-      x: layout.squareX,
-      y: layout.squareY + layout.squarePts + 10,
-      size: 11,
-      font: fontBold,
-      color: rgb(0.12, 0.14, 0.18),
-    });
-    const dimLabel = `Sheet: ${layout.sheetIn.toFixed(2)} in (${layout.sheetMm.toFixed(1)} mm)  |  Cube Edge s = L/4: ${layout.cubeEdgeIn.toFixed(2)} in (${layout.cubeEdgeMm.toFixed(1)} mm)  |  ${options.dpi} DPI`;
+    const prefix = options.title ? `${options.title}  |  ` : '';
+    const dimLabel = `${prefix}Sheet: ${layout.sheetIn.toFixed(2)} in (${layout.sheetMm.toFixed(1)} mm)  |  Cube Edge s = L/4: ${layout.cubeEdgeIn.toFixed(2)} in (${layout.cubeEdgeMm.toFixed(1)} mm)  |  ${options.dpi} DPI`;
     page1.drawText(dimLabel, {
       x: layout.squareX,
-      y: layout.marginPts + 102,
-      size: 8.5,
+      y: layout.squareY - 18,
+      size: 8.2,
       font: fontBold,
       color: rgb(0.15, 0.18, 0.22),
     });
 
     const steps = [
-      '1. Cut out the outer square cleanly along the solid black border.',
+      '1. Cut out the outer square cleanly using the corner crop marks.',
       '2. Pre-crease both long diagonals (colored side OUT), unfold, then collapse horizontal midline inward into a 4-flap triangle (Waterbomb Base).',
       '3. Fold all 4 outer base corners up to the top apex along the long-dashed lines to form a diamond.',
       '4. Fold all 4 left/right diamond points inward to the vertical centerline along the dot-dashed lines.',
       '5. Fold the 4 top loose tips down along the dotted lines and tuck securely inside the adjacent pockets. Blow gently into the bottom opening to inflate.',
     ];
-    let y = layout.marginPts + 86;
+    let y = layout.squareY - 34;
     for (const line of steps) {
       page1.drawText(line, {
         x: layout.squareX,
@@ -192,25 +202,25 @@ export async function generateWaterbombPdf(
     }
   }
 
-  // Optional Page 2: Horizontally mirrored Duplex Back-Side Fold Guide
+  // Optional Page 2: Horizontally mirrored Duplex Back-Side Fold Guide (top-flush registration)
   if (options.includeDuplexBackGuide) {
     const page2 = doc.addPage([layout.pageWidthPts, layout.pageHeightPts]);
+    drawCreasesOnPdfPage(page2, layout, 'full', 0.9, true);
     page2.drawText(
       'DUPLEX BACK-SIDE FOLD GUIDE (PAGE 2 — Horizontally Mirrored; Print 2-Sided Flip on Long Edge)',
       {
         x: layout.squareX,
-        y: layout.squareY + layout.squarePts + 10,
-        size: 9.2,
+        y: layout.squareY - 18,
+        size: 8.8,
         font: fontBold,
         color: rgb(0.12, 0.14, 0.18),
       },
     );
-    drawCreasesOnPdfPage(page2, layout, 'full', 0.9, true);
     page2.drawText(
       'Back-Side Polarity Legend: Orange Solid = Valley from Back (Mountain from Printed Front)  |  Blue Dashed = Mountain from Back (Valley from Printed Front)',
       {
         x: layout.squareX,
-        y: layout.marginPts + 18,
+        y: layout.squareY - 32,
         size: 7.5,
         font,
         color: rgb(0.24, 0.27, 0.32),
@@ -303,13 +313,23 @@ export async function encodeRgbaToRasterBlob(
   }
 }
 
+/** Browser helper: encode RgbaBuffer to PNG or JPEG Uint8Array via OffscreenCanvas or HTMLCanvasElement */
+export async function encodeRgbaToRasterBytes(
+  buf: RgbaBuffer,
+  mime: 'image/png' | 'image/jpeg',
+  quality = 0.92,
+  samplingMode: SamplingMode = 'smooth',
+): Promise<Uint8Array> {
+  const blob = await encodeRgbaToRasterBlob(buf, mime, quality, samplingMode);
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
 /** Browser helper: encode RgbaBuffer to PNG Uint8Array via OffscreenCanvas or HTMLCanvasElement */
 export async function encodeRgbaToPngBytes(
   buf: RgbaBuffer,
   samplingMode: SamplingMode = 'smooth',
 ): Promise<Uint8Array> {
-  const blob = await encodeRgbaToRasterBlob(buf, 'image/png', undefined, samplingMode);
-  return new Uint8Array(await blob.arrayBuffer());
+  return encodeRgbaToRasterBytes(buf, 'image/png', undefined, samplingMode);
 }
 
 /**

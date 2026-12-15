@@ -168,6 +168,8 @@
 
 .mc-search-input {
   width: 100%;
+  -webkit-appearance: none;
+  appearance: none;
   background: #121214;
   color: #f2efe9;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -177,6 +179,15 @@
   font-size: 13px;
   line-height: 1.35;
   transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.mc-search-input::-webkit-search-decoration,
+.mc-search-input::-webkit-search-cancel-button,
+.mc-search-input::-webkit-search-results-button,
+.mc-search-input::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .mc-search-input::placeholder {
@@ -312,7 +323,13 @@
   font-variant-numeric: tabular-nums;
 }
 
-.mc-featured-grid,
+.mc-featured-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
 .mc-all-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(114px, 1fr));
@@ -394,8 +411,10 @@
 .mc-thumb-img {
   width: 34px;
   height: 34px;
+  aspect-ratio: 1 / 1;
   display: block;
-  object-fit: contain;
+  object-fit: cover;
+  object-position: top center;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
 }
@@ -575,7 +594,11 @@
     padding: 12px;
   }
 
-  .mc-featured-grid,
+  .mc-featured-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 7px;
+  }
+
   .mc-all-grid {
     grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
     gap: 7px;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
   Download,
   FileText,
   Image as ImageIcon,
+  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -74,8 +76,8 @@ import {
   buildVectorCreaseSvg,
   computePrintLayout,
   downscaleRgbaIfNeeded,
-  encodeRgbaToPngBytes,
   encodeRgbaToRasterBlob,
+  encodeRgbaToRasterBytes,
   exportOrShareBlob,
   generateWaterbombPdf,
   getMaxClientTextureDim,
@@ -269,6 +271,11 @@ export const App: React.FC = () => {
         ? window.innerWidth < 768
         : false,
   );
+  const [isCoarsePointer, setIsCoarsePointer] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(pointer: coarse)')?.matches)
+      : false,
+  );
   const [mobileSheetTab, setMobileSheetTab] = useState<MobileSheetTab>('artwork');
   const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>('half');
   const sheetDragStartYRef = useRef<number | null>(null);
@@ -290,6 +297,12 @@ export const App: React.FC = () => {
   const [bakeCount, setBakeCount] = useState(0);
   const [isBaking, setIsBaking] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<'idle' | 'saved' | 'error'>('idle');
+  const [exportToast, setExportToast] = useState<{ kind: 'saved' | 'error'; message: string } | null>(
+    null,
+  );
+  const [isLoadingCdnBlock, setIsLoadingCdnBlock] = useState<string | null>(null);
+  const exportToastTimerRef = useRef<number | null>(null);
   const [verificationReport, setVerificationReport] = useState<RoundTripVerificationReport | null>(
     null,
   );
@@ -323,11 +336,28 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 767px)');
+    const mqCoarse = window.matchMedia('(pointer: coarse)');
     const onChange = () => setIsMobileViewport(mq.matches);
+    const onCoarseChange = () => setIsCoarsePointer(mqCoarse.matches);
     onChange();
+    onCoarseChange();
     mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+    mqCoarse.addEventListener('change', onCoarseChange);
+    return () => {
+      mq.removeEventListener('change', onChange);
+      mqCoarse.removeEventListener('change', onCoarseChange);
+    };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (exportToastTimerRef.current !== null) {
+        window.clearTimeout(exportToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isTouchOrMobile = isMobileViewport || isCoarsePointer;
 
   const previewBakeResolution = isMobileViewport ? 512 : 768;
 
@@ -588,6 +618,8 @@ export const App: React.FC = () => {
         : minecraftVersion === '1.21.4'
           ? 'grass_block'
           : 'grass_normal';
+    const label = targetPreset === 'minecraft_crafting_table' ? 'Crafting Table' : 'Grass Block';
+    setIsLoadingCdnBlock(label);
 
     loadMinecraftBlockFaces(blockId, minecraftVersion, 256)
       .then((faces) => {
@@ -605,10 +637,16 @@ export const App: React.FC = () => {
       })
       .catch(() => {
         // Silently retain instant procedural pixel art when offline or CDN unreachable
+      })
+      .finally(() => {
+        if (!cancelled && seq === cdnUpgradeSeqRef.current) {
+          setIsLoadingCdnBlock(null);
+        }
       });
 
     return () => {
       cancelled = true;
+      setIsLoadingCdnBlock(null);
     };
   }, [inputTab, activePreset, activeMinecraftBlock, minecraftVersion, cdnRefreshTick]);
 
@@ -1207,6 +1245,19 @@ export const App: React.FC = () => {
   );
 
   // High-DPI Print Export handlers
+  const showExportFeedback = useCallback((kind: 'saved' | 'error', message: string) => {
+    if (exportToastTimerRef.current !== null) {
+      window.clearTimeout(exportToastTimerRef.current);
+    }
+    setExportStatus(kind);
+    setExportToast({ kind, message });
+    exportToastTimerRef.current = window.setTimeout(() => {
+      setExportStatus('idle');
+      setExportToast(null);
+      exportToastTimerRef.current = null;
+    }, kind === 'saved' ? 2200 : 4500);
+  }, []);
+
   const bakeAtExportResolution = useCallback(
     async (targetPx: number): Promise<RgbaBuffer> => {
       if (directSheetOverride) return directSheetOverride;
@@ -1215,7 +1266,7 @@ export const App: React.FC = () => {
         resolution: targetPx,
         sheetSizeMm: printLayout.sheetMm,
         bleedMm,
-        supersample: 2,
+        supersample: 1,
       });
       return res.sheet;
     },
@@ -1224,9 +1275,30 @@ export const App: React.FC = () => {
 
   const handleExportPdf = useCallback(
     async (overrideSource?: TargetTextureSource, overrideTitle?: string, filename?: string) => {
+      if (exportToastTimerRef.current !== null) {
+        window.clearTimeout(exportToastTimerRef.current);
+        exportToastTimerRef.current = null;
+      }
+      setExportStatus('idle');
+      setExportToast(null);
       setIsExporting(true);
       try {
-        const targetPx = Math.min(4096, Math.round(printLayout.sheetIn * dpi));
+        // Yield a browser paint frame so the loading spinner renders cleanly before Worker/encoding work.
+        await new Promise<void>((resolve) => {
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => setTimeout(resolve, 0));
+          } else {
+            setTimeout(resolve, 0);
+          }
+        });
+
+        const mode: SamplingMode = overrideSource ? 'smooth' : effectiveSamplingMode;
+        const rawTargetPx = Math.min(4096, Math.round(printLayout.sheetIn * dpi));
+        const targetPx =
+          mode === 'pixel'
+            ? Math.min(4096, Math.max(1024, Math.round(rawTargetPx / 64) * 64))
+            : rawTargetPx;
+
         const sheet = overrideSource
           ? (
               await bakeInBackgroundWorker(overrideSource, {
@@ -1238,11 +1310,13 @@ export const App: React.FC = () => {
             ).sheet
           : await bakeAtExportResolution(targetPx);
 
-        const pngBytes = await encodeRgbaToPngBytes(
+        const imageBytes = await encodeRgbaToRasterBytes(
           sheet,
-          overrideSource ? 'smooth' : effectiveSamplingMode,
+          mode === 'pixel' ? 'image/png' : 'image/jpeg',
+          mode === 'pixel' ? undefined : 0.85,
+          mode,
         );
-        const { pdfBytes } = await generateWaterbombPdf(pngBytes, {
+        const { pdfBytes } = await generateWaterbombPdf(imageBytes, {
           paper: paperFormat,
           dpi,
           marginMm,
@@ -1254,10 +1328,22 @@ export const App: React.FC = () => {
             overrideTitle ??
             (activeMinecraftBlock ? `PhotoBomb3D — ${activeMinecraftBlock.name}` : undefined),
         });
-        await exportOrShareBlob(
+        const outcome = await exportOrShareBlob(
           new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
           filename ?? `photobomb3d-${paperFormat}-${dpi}dpi.pdf`,
           overrideTitle ?? 'PhotoBomb3D Print Sheet',
+        );
+        if (outcome === 'downloaded' || outcome === 'shared') {
+          const kb = Math.round(pdfBytes.byteLength / 1024);
+          showExportFeedback(
+            'saved',
+            outcome === 'shared' ? `PDF ready (${kb} KB)` : `Saved PDF (${kb} KB)`,
+          );
+        }
+      } catch (err: unknown) {
+        showExportFeedback(
+          'error',
+          err instanceof Error ? err.message : 'PDF export failed. Please try again.',
         );
       } finally {
         setIsExporting(false);
@@ -1278,6 +1364,7 @@ export const App: React.FC = () => {
       creaseOpacity,
       includeDuplexBackGuide,
       includeFooterInstructions,
+      showExportFeedback,
     ],
   );
 
@@ -1738,10 +1825,33 @@ export const App: React.FC = () => {
             disabled={isExporting}
             data-testid="btn-export-pdf"
           >
-            <Download size={13} />
-            <span className="label-desktop">{isExporting ? 'Exporting…' : 'Print / Export PDF'}</span>
-            <span className="label-mobile">{isExporting ? '…' : 'Print'}</span>
+            {isExporting ? (
+              <Loader2 size={13} className="ui-spin" />
+            ) : exportStatus === 'saved' ? (
+              <Check size={13} />
+            ) : (
+              <Download size={13} />
+            )}
+            <span className="label-desktop">
+              {isExporting
+                ? 'Preparing PDF…'
+                : exportStatus === 'saved'
+                  ? 'Saved ✓'
+                  : 'Print / Export PDF'}
+            </span>
+            <span className="label-mobile">
+              {isExporting ? 'Preparing…' : exportStatus === 'saved' ? 'Saved ✓' : 'Print'}
+            </span>
           </button>
+          {exportToast && (
+            <div
+              className={`export-toast ${exportToast.kind === 'error' ? 'is-error' : ''}`}
+              role="status"
+              data-testid="export-status-toast"
+            >
+              {exportToast.message}
+            </div>
+          )}
         </div>
       </header>
 
@@ -1877,7 +1987,11 @@ export const App: React.FC = () => {
                 Drop cube net, 360° map, or 6 images
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {uploadedLabel ? `Loaded: ${uploadedLabel}` : 'Click to upload or drop onto the cube'}
+                {uploadedLabel
+                  ? `Loaded: ${uploadedLabel}`
+                  : isTouchOrMobile
+                    ? 'Tap to choose from Photos or Files'
+                    : 'Click to upload or drop onto the cube'}
               </div>
               <input
                 type="file"
@@ -3004,9 +3118,27 @@ export const App: React.FC = () => {
                   >
                     {foldT < 4.95 || isPlaying
                       ? plainFoldCaptions[currentStageIndex]
-                      : 'Drag to orbit · Drop any image here'}
+                      : isTouchOrMobile
+                        ? 'Drag to orbit · Pinch to zoom'
+                        : 'Drag to orbit · Drop any image here'}
                   </span>
                 ) : null}
+                {isLoadingCdnBlock && (
+                  <span
+                    className="viewport-chip"
+                    data-testid="cdn-loading-indicator"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      background: 'rgba(17, 17, 18, 0.86)',
+                      color: 'var(--text-dim)',
+                    }}
+                  >
+                    <Loader2 size={11} className="ui-spin" />
+                    <span>Loading {isLoadingCdnBlock} textures…</span>
+                  </span>
+                )}
               </div>
 
               {viewportMode === 'compare' && activeSource?.mode === 'cube' && (

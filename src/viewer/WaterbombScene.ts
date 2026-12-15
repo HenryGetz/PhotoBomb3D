@@ -334,8 +334,8 @@ export class WaterbombViewerController {
       polygonOffsetUnits: 1,
     });
     this.edgeMat = new THREE.MeshStandardMaterial({
-      color: 0xf0ece3,
-      roughness: 0.88,
+      color: 0xb0aba1,
+      roughness: 0.94,
       metalness: 0.0,
       side: THREE.FrontSide,
       transparent: false,
@@ -606,8 +606,8 @@ export class WaterbombViewerController {
   }
 
   private addLights(scene: THREE.Scene, castShadows: boolean): void {
-    const hemi = new THREE.HemisphereLight(0xf2efe9, 0x26262b, 0.68);
-    const key = new THREE.DirectionalLight(0xfffbf4, 1.68);
+    const hemi = new THREE.HemisphereLight(0xf2efe9, 0x36363e, 0.78);
+    const key = new THREE.DirectionalLight(0xfffbf4, 1.65);
     key.position.set(0.95, 1.32, 1.02);
     if (castShadows) {
       key.castShadow = true;
@@ -622,11 +622,13 @@ export class WaterbombViewerController {
       key.shadow.normalBias = 0.001;
       this.keyLight = key;
     }
-    const fill = new THREE.DirectionalLight(0xd8e0ea, 0.36);
+    const fill = new THREE.DirectionalLight(0xd8e2ee, 0.44);
     fill.position.set(-1.35, -0.35, -1.15);
-    const rim = new THREE.DirectionalLight(0xf5f2eb, 0.38);
-    rim.position.set(-0.85, 0.95, -1.15);
-    scene.add(hemi, key, fill, rim);
+    const rim = new THREE.DirectionalLight(0xeef4ff, 0.68);
+    rim.position.set(-1.05, 1.15, -1.25);
+    const rimRight = new THREE.DirectionalLight(0xe5ecf7, 0.34);
+    rimRight.position.set(1.15, 0.72, -1.18);
+    scene.add(hemi, key, fill, rim, rimRight);
   }
 
   public setSheetTexture(sheet: RgbaBuffer, samplingMode?: SamplingMode): void {
