@@ -1,0 +1,667 @@
+import { expect, test, type Page } from '@playwright/test';
+
+interface TestHooksState {
+  foldT: number;
+  isBaking: boolean;
+  bakeCount: number;
+  auditReport: { overallFrontCoveragePct: number; overallBackExposurePct: number };
+  verificationReport: { meanSsim: number; allIdenticalOrientation: boolean } | null;
+  hasBake: boolean;
+  inflationMode: string;
+  showSeamMap: boolean;
+  blowholeFace: string;
+  poleRollDeg: number;
+  keepFrontSeamFree: boolean;
+  selectedTargetFace: string | null;
+  selectedPhysicalSlot: string | null;
+  syncCompareCameras: boolean;
+}
+
+type WindowWithHooks = Window & {
+  __waterbombTestHooks?: {
+    getState: () => TestHooksState;
+    setFoldT: (v: number) => void;
+    setCameraSpherical: (a: number, e: number, r: number) => void;
+    resetCamera: () => void;
+    captureWebGLFaces: (n: number) => Record<string, Uint8ClampedArray>;
+  };
+};
+
+async function waitForInitialBake(page: Page): Promise<number> {
+  await page.waitForFunction(() => {
+    const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+    return !!st && st.hasBake && !st.isBaking;
+  });
+  await page.waitForTimeout(150);
+  return page.evaluate(
+    () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+  );
+}
+
+async function waitNextBake(page: Page, prevCount: number): Promise<number> {
+  await page.waitForFunction((target) => {
+    const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+    return !!st && !st.isBaking && st.bakeCount > target;
+  }, prevCount);
+  await page.waitForTimeout(140);
+  return page.evaluate(
+    () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+  );
+}
+
+async function assertCraftControlsAndPalette(page: Page): Promise<void> {
+  const report = await page.evaluate(() => {
+    const orangeHits: string[] = [];
+    const badCheckboxes: string[] = [];
+    const badSliders: string[] = [];
+
+    const hasOrange = (val: string) =>
+      val.includes('249, 115, 22') || val.toLowerCase().includes('#f97316');
+
+    document
+      .querySelectorAll('button, .btn, .badge, .segmented-btn, .tab-btn, .fold-tick-btn, input, svg *')
+      .forEach((el) => {
+        const cs = getComputedStyle(el);
+        for (const prop of ['backgroundColor', 'color', 'borderColor', 'fill', 'stroke'] as const) {
+          if (hasOrange(cs[prop] ?? '')) {
+            orangeHits.push(`${el.tagName}.${el.className}:${prop}=${cs[prop]}`);
+          }
+        }
+      });
+
+    document.querySelectorAll<HTMLInputElement>("input[type='checkbox']").forEach((cb, i) => {
+      const cs = getComputedStyle(cb);
+      const app = cs.appearance || cs.webkitAppearance;
+      const bg = cs.backgroundColor;
+      if (app !== 'none' || bg.includes('0, 122, 255') || bg.includes('59, 130, 246')) {
+        badCheckboxes.push(`cb#${i}:app=${app},bg=${bg}`);
+      }
+    });
+
+    document.querySelectorAll<HTMLInputElement>("input[type='range']").forEach((rng, i) => {
+      const cs = getComputedStyle(rng);
+      const app = cs.appearance || cs.webkitAppearance;
+      if (app !== 'none') {
+        badSliders.push(`range#${i}:app=${app}`);
+      }
+    });
+
+    const exportBtn = document.querySelector<HTMLElement>('[data-testid="btn-export-pdf"]');
+    const exportCs = exportBtn ? getComputedStyle(exportBtn) : null;
+
+    const sectionTitles = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid="guided-sidebar"] .section-title > span:first-child'),
+    ).map((el) => ({
+      text: el.textContent?.trim() ?? '',
+      textTransform: getComputedStyle(el).textTransform,
+    }));
+
+    const actionButtons = Array.from(
+      document.querySelectorAll<HTMLElement>('.face-action-bar .btn'),
+    ).map((el) => {
+      const cs = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        text: el.textContent?.trim() ?? '',
+        whiteSpace: cs.whiteSpace,
+        height: rect.height,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      };
+    });
+
+    return {
+      orangeHits,
+      badCheckboxes,
+      badSliders,
+      exportBg: exportCs?.backgroundColor ?? '',
+      exportColor: exportCs?.color ?? '',
+      sectionTitles,
+      actionButtons,
+    };
+  });
+
+  expect(report.orangeHits).toEqual([]);
+  expect(report.badCheckboxes).toEqual([]);
+  expect(report.badSliders).toEqual([]);
+  expect(report.exportBg).toBe('rgb(242, 239, 233)');
+  expect(report.exportColor).toBe('rgb(18, 18, 20)');
+  expect(report.sectionTitles.map((s) => s.text)).toEqual([
+    'Artwork',
+    'Orientation & mapping',
+    'Print setup',
+  ]);
+  for (const title of report.sectionTitles) {
+    expect(title.textTransform).toBe('none');
+  }
+  expect(report.actionButtons.length).toBe(3);
+  for (const btn of report.actionButtons) {
+    expect(btn.whiteSpace).toBe('nowrap');
+    expect(btn.height).toBeLessThanOrEqual(32);
+    expect(btn.scrollWidth).toBeLessThanOrEqual(btn.clientWidth + 1);
+  }
+}
+
+async function computeWebGLFaceStats(page: Page, faceSize: number, centerMargin = 0) {
+  return page.evaluate(
+    ({ size, margin }) => {
+      const faces = (window as unknown as WindowWithHooks).__waterbombTestHooks!.captureWebGLFaces(
+        size,
+      );
+      const stats: Record<
+        string,
+        { nonBlackPct: number; meanR: number; meanG: number; meanB: number }
+      > = {};
+      for (const [k, buf] of Object.entries(faces)) {
+        let nonBlack = 0;
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let cnt = 0;
+        for (let r = margin; r < size - margin; r++) {
+          for (let c = margin; c < size - margin; c++) {
+            const i = (r * size + c) * 4;
+            const red = buf[i]!;
+            const grn = buf[i + 1]!;
+            const blu = buf[i + 2]!;
+            if (red + grn + blu > 15) nonBlack++;
+            rSum += red;
+            gSum += grn;
+            bSum += blu;
+            cnt++;
+          }
+        }
+        stats[k] = {
+          nonBlackPct: (nonBlack / cnt) * 100,
+          meanR: rSum / cnt,
+          meanG: gSum / cnt,
+          meanB: bSum / cnt,
+        };
+      }
+      return stats;
+    },
+    { size: faceSize, margin: centerMargin },
+  );
+}
+
+test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
+  test('verifies Craft Redesign UI, seam-free defaults, MiniCubeNet + 3D face selection, Calibration Cube, References, Uploads, and PDF export', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await page.goto('/');
+    let bakeSeq = await waitForInitialBake(page);
+    await page.screenshot({ path: 'output/e2e-craft-default.png' });
+
+    // 1. Default Seam-Free Orientation & Craft Redesign DOM/CSS Verification
+    const initState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(initState.keepFrontSeamFree).toBe(true);
+    expect(initState.blowholeFace).toBe('bottom');
+    expect(initState.poleRollDeg).toBe(270);
+    expect(initState.inflationMode).toBe('real_paper');
+    expect(initState.showSeamMap).toBe(false);
+    await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
+
+    await expect(page.locator('.brand-title')).toHaveText('PhotoBomb3D');
+    await expect(page).toHaveTitle('PhotoBomb3D');
+    await expect(page.getByTestId('audit-badge')).toHaveCount(0);
+    await expect(page.getByTestId('ssim-badge')).toHaveCount(0);
+    await expect(page.getByTestId('btn-export-pdf')).toHaveClass(/btn-primary/);
+    await expect(page.getByTestId('btn-play-fold')).not.toHaveClass(/btn-primary/);
+
+    await assertCraftControlsAndPalette(page);
+
+    const defaultBodyText = await page.locator('body').innerText();
+    expect(defaultBodyText).not.toContain('SSIM');
+    expect(defaultBodyText).not.toContain('Back Exposed');
+    expect(defaultBodyText).not.toContain('s = L / 4');
+    expect(defaultBodyText).not.toContain('s = L/4');
+    expect(defaultBodyText).not.toContain('Closed Pole');
+    expect(defaultBodyText).not.toContain('+Y');
+    expect(defaultBodyText).not.toContain('-X');
+    expect(defaultBodyText).not.toContain('1. ARTWORK');
+
+    const sidebarFit = await page.getByTestId('guided-sidebar').evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(sidebarFit.scrollHeight).toBeLessThanOrEqual(sidebarFit.clientHeight + 2);
+
+    // Check View Options & Advanced Print sliders/checkboxes also use custom appearance
+    await page.getByTestId('btn-view-options').click();
+    await assertCraftControlsAndPalette(page);
+    await page.getByTestId('btn-view-options').click();
+
+    // 2. Plain-English fold caption shows teaching step while folding
+    await page.getByTestId('stage-pockets').click();
+    await page.waitForTimeout(120);
+    await expect(page.getByTestId('fold-caption')).toContainText('Step 4 of 6:');
+    await page.getByTestId('stage-inflated').click();
+    await page.waitForTimeout(120);
+    await expect(page.getByTestId('fold-caption')).toContainText('Drag to orbit');
+
+    // 3. Verify Diagnostics telemetry & Seam-Free Calibration Cube WebGL accuracy
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await expect(page.getByTestId('audit-badge')).toContainText('Front 100.0% · Back Exposed 0.00%');
+    await expect(page.getByTestId('ssim-badge')).toBeVisible({ timeout: 20000 });
+    const seamFreeSsimText = await page.getByTestId('ssim-badge').innerText();
+    await page.getByTestId('btn-diagnostics-menu').click();
+    expect(seamFreeSsimText).toContain('Orientation OK');
+    const seamFreeSsimMatch = seamFreeSsimText.match(/SSIM\s+([\d.]+)%/);
+    expect(seamFreeSsimMatch).not.toBeNull();
+    expect(Number(seamFreeSsimMatch![1])).toBeGreaterThan(97);
+
+    // Verify Seam-Free WebGL 6-face accuracy (Crisp Cube with Front art on seamless Right slot)
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
+    await page.getByTestId('btn-view-options').click();
+    await page.waitForTimeout(140);
+
+    const seamFreeCalStats = await computeWebGLFaceStats(page, 96, 0);
+    for (const faceName of ['top', 'bottom', 'front', 'back', 'left', 'right']) {
+      expect(seamFreeCalStats[faceName]!.nonBlackPct).toBeGreaterThan(99.5);
+    }
+    expect(seamFreeCalStats.top!.meanG).toBeGreaterThan(seamFreeCalStats.top!.meanR);
+    expect(seamFreeCalStats.right!.meanR).toBeGreaterThan(seamFreeCalStats.right!.meanB);
+
+    // 4. Interactive MiniCubeNet + .face-action-bar + Direct 3D Simulator Face Click
+    await expect(page.getByTestId('mini-cube-net')).toBeVisible();
+    for (const f of ['top', 'bottom', 'front', 'back', 'left', 'right']) {
+      await expect(page.getByTestId(`mini-net-face-${f}`)).toBeVisible();
+    }
+    await expect(page.getByTestId('mini-net-face-front')).toHaveClass(/is-front/);
+
+    await page.getByTestId('mini-net-face-top').click();
+    await expect(page.getByTestId('mini-net-face-top')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('mini-net-face-top')).toHaveClass(/is-selected/);
+
+    // Rotate 90° on selected face ('top')
+    await page.locator('.face-action-bar').getByRole('button', { name: 'Rotate 90°' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('guided-sidebar')).toContainText('top · 90°');
+
+    // Set Front puts 'top' onto the primary front-viewing seamless surface
+    await page.locator('.face-action-bar').getByRole('button', { name: 'Set Front' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('mini-net-face-top')).toHaveClass(/is-front/);
+
+    // Blowhole button moves blowhole onto selected face ('left')
+    await page.getByTestId('mini-net-face-left').click();
+    await page.locator('.face-action-bar').getByRole('button', { name: 'Blowhole' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/has-blowhole/);
+    await expect(page.getByLabel('Blowhole Placement')).toHaveValue('left');
+
+    // Restore Calibration preset (resets transforms + seam-free front), then test 3D simulator click
+    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Real Paper', exact: true }).click();
+    await page.getByTestId('btn-view-options').click();
+    await page.waitForTimeout(150);
+
+    const simCanvasBox = await page.locator('[data-testid="webgl-viewport"] canvas').boundingBox();
+    expect(simCanvasBox).not.toBeNull();
+    // Click physical front (+Z) face on 3D cube in simulator view (left-of-center at 3/4 view)
+    await page.mouse.click(
+      simCanvasBox!.x + simCanvasBox!.width * 0.42,
+      simCanvasBox!.y + simCanvasBox!.height * 0.54,
+    );
+    await page.waitForTimeout(80);
+    const afterSimLeftClick = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(afterSimLeftClick.selectedPhysicalSlot).toBe('front');
+    expect(afterSimLeftClick.selectedTargetFace).not.toBe('front');
+    await expect(
+      page.getByTestId(`mini-net-face-${afterSimLeftClick.selectedTargetFace}`),
+    ).toHaveAttribute('aria-pressed', 'true');
+
+    // Click physical right (+X) face on 3D cube (holds target 'front' in seam-free mode) and hover it
+    await page.mouse.click(
+      simCanvasBox!.x + simCanvasBox!.width * 0.58,
+      simCanvasBox!.y + simCanvasBox!.height * 0.54,
+    );
+    await page.mouse.move(
+      simCanvasBox!.x + simCanvasBox!.width * 0.58,
+      simCanvasBox!.y + simCanvasBox!.height * 0.54,
+    );
+    await page.waitForTimeout(120);
+    const afterSimRightClick = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(afterSimRightClick.selectedPhysicalSlot).toBe('right');
+    expect(afterSimRightClick.selectedTargetFace).toBe('front');
+    await expect(page.getByTestId('mini-net-face-front')).toHaveAttribute('aria-pressed', 'true');
+    await page.screenshot({ path: 'output/e2e-craft-mini-net-mapping.png' });
+
+    // 5. Standard Calibration Cube (Keep front face seam-free UNCHECKED): Crisp + Soft Balloon WebGL 6-face accuracy
+    await page.getByLabel('Load sample').selectOption('calibration');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByLabel('Keep front face seam-free').uncheck();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
+    const stdCalState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(stdCalState.keepFrontSeamFree).toBe(false);
+    expect(stdCalState.blowholeFace).toBe('bottom');
+    expect(stdCalState.poleRollDeg).toBe(0);
+
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
+    await page.getByTestId('btn-view-options').click();
+    await page.waitForTimeout(120);
+
+    const calWebGLStats = await computeWebGLFaceStats(page, 96, 0);
+    for (const faceName of ['top', 'bottom', 'front', 'back', 'left', 'right']) {
+      expect(calWebGLStats[faceName]!.nonBlackPct).toBeGreaterThan(99.5);
+    }
+    expect(calWebGLStats.top!.meanG).toBeGreaterThan(calWebGLStats.top!.meanR);
+    expect(calWebGLStats.front!.meanR).toBeGreaterThan(calWebGLStats.front!.meanB);
+    expect(calWebGLStats.right!.meanB).toBeGreaterThan(calWebGLStats.right!.meanR);
+
+    await page.getByTestId('btn-diagnostics-menu').click();
+    const stdSsimText = await page.getByTestId('ssim-badge').innerText();
+    await page.getByTestId('btn-diagnostics-menu').click();
+    expect(stdSsimText).toContain('Orientation OK');
+    expect(Number(stdSsimText.match(/SSIM\s+([\d.]+)%/)![1])).toBeGreaterThan(97);
+
+    // Soft Balloon mode on Standard Calibration Cube
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Soft Balloon', exact: true }).click();
+    await page.getByTestId('btn-view-options').click();
+    await page.waitForTimeout(180);
+    await page.screenshot({ path: 'output/e2e-balloon-cal.png' });
+
+    const balloonWebGLStats = await computeWebGLFaceStats(page, 96, 12);
+    for (const faceName of ['top', 'bottom', 'front', 'back', 'left', 'right']) {
+      expect(balloonWebGLStats[faceName]!.nonBlackPct).toBeGreaterThan(99.0);
+    }
+    expect(balloonWebGLStats.top!.meanG).toBeGreaterThan(balloonWebGLStats.top!.meanR);
+    expect(balloonWebGLStats.front!.meanR).toBeGreaterThan(balloonWebGLStats.front!.meanB);
+    expect(balloonWebGLStats.right!.meanB).toBeGreaterThan(balloonWebGLStats.right!.meanR);
+
+    // Side-by-Side + Diff Heatmap on Calibration Cube
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
+    await page.getByRole('button', { name: 'Side-by-Side', exact: true }).click();
+    await page.waitForTimeout(220);
+    await page.getByTestId('btn-view-options').click();
+    await page.getByLabel('Diff Heatmap').click();
+    await page.getByTestId('btn-view-options').click();
+    await page.waitForTimeout(220);
+    await page.screenshot({ path: 'output/e2e-diff-heatmap.png' });
+    await page.getByTestId('btn-view-options').click();
+    await page.getByLabel('Diff Heatmap').click();
+    await page.getByTestId('btn-view-options').click();
+
+    // 6. Reference PDFs in WebGL viewport
+    await page.getByRole('button', { name: '3D Cube' }).click();
+    await page.getByLabel('Load sample').selectOption('ref_luhman16b');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    const luhmanWhitePct = await page.evaluate(() => {
+      const faces = (window as unknown as WindowWithHooks).__waterbombTestHooks!.captureWebGLFaces(96);
+      let white = 0;
+      let total = 0;
+      for (const buf of Object.values(faces)) {
+        for (let i = 0; i < buf.length; i += 4) {
+          total++;
+          if (buf[i]! > 245 && buf[i + 1]! > 245 && buf[i + 2]! > 245) white++;
+        }
+      }
+      return (white / total) * 100;
+    });
+    expect(luhmanWhitePct).toBeLessThan(1.5);
+
+    await page.getByLabel('Load sample').selectOption('ref_minerboxes');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    const minerStats = await page.evaluate(() => {
+      const faces = (window as unknown as WindowWithHooks).__waterbombTestHooks!.captureWebGLFaces(96);
+      let topGreen = 0;
+      const top = faces.top!;
+      for (let i = 0; i < top.length; i += 4) {
+        if (top[i + 1]! > top[i]! + 15 && top[i + 1]! > top[i + 2]! + 15) topGreen++;
+      }
+      return { topGreenPct: (topGreen / (96 * 96)) * 100 };
+    });
+    expect(minerStats.topGreenPct).toBeGreaterThan(93);
+
+    // 7. Auto-detection: 2:1 panorama upload AND fresh Cross-Net upload (resets seam-free ON)
+    const panoBuffer = await page.evaluate(async () => {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 32;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(0, 0, 64, 16);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(0, 16, 64, 16);
+      const blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b!), 'image/png'));
+      return Array.from(new Uint8Array(await blob.arrayBuffer()));
+    });
+    await page.getByTestId('artwork-file-input').setInputFiles({
+      name: 'test-equirect-2to1.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(panoBuffer),
+    });
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('artwork-dropzone')).toContainText('test-equirect-2to1.png');
+    await expect(page.getByText('360° sphere')).toBeVisible();
+
+    const crossNetBuffer = await page.evaluate(async () => {
+      const c = document.createElement('canvas');
+      c.width = 96;
+      c.height = 72;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#c84b31';
+      ctx.fillRect(0, 0, 96, 72);
+      ctx.fillStyle = '#2d4263';
+      ctx.fillRect(24, 24, 24, 24);
+      const blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b!), 'image/png'));
+      return Array.from(new Uint8Array(await blob.arrayBuffer()));
+    });
+    await page.getByTestId('artwork-file-input').setInputFiles({
+      name: 'test-cross-net.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(crossNetBuffer),
+    });
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('artwork-dropzone')).toContainText('test-cross-net.png');
+    await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
+    const afterCrossDropState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(afterCrossDropState.keepFrontSeamFree).toBe(true);
+    expect(afterCrossDropState.blowholeFace).toBe('bottom');
+    expect(afterCrossDropState.poleRollDeg).toBe(270);
+
+    // 8. Check Adjust Input Layout tabs & restore Calibration/Dayton
+    await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
+    await page.getByRole('button', { name: 'Cross Net', exact: true }).click();
+    await expect(page.getByText('Grid Scale')).toBeVisible();
+    await page.getByRole('button', { name: '6 Faces', exact: true }).click();
+    await expect(page.locator('.face-slot-header').first()).toBeVisible();
+    await page.getByRole('button', { name: '360° Map', exact: true }).click();
+    await expect(page.getByText('YAW')).toBeVisible();
+    await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
+
+    // 9. Print Sheet (2D) & Calibration Cube PDF Download & Primary PDF Download
+    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await page.waitForTimeout(220);
+    await expect(page.getByText('Flat-Sheet Inspector')).toBeVisible();
+
+    await page.getByRole('button', { name: '3D Cube' }).click();
+    await page.waitForTimeout(200);
+
+    const calDownloadPromise = page.waitForEvent('download');
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('btn-print-calibration').click();
+    const calDownload = await calDownloadPromise;
+    expect(calDownload.suggestedFilename()).toContain('photobomb3d-calibration-cube');
+    await expect(page.getByTestId('btn-export-pdf')).toBeEnabled({ timeout: 20000 });
+
+    const mainPdfPromise = page.waitForEvent('download');
+    await page.getByTestId('btn-export-pdf').click();
+    const mainPdf = await mainPdfPromise;
+    expect(mainPdf.suggestedFilename()).toMatch(/^photobomb3d-letter-\d+dpi\.pdf$/);
+
+    expect(errors).toEqual([]);
+  });
+
+  test('renders Dayton Real Paper fold keyframes (0.0..1.0), Side-by-Side mapping, Spin/Rotate, and 2D Seam Inspector', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await page.goto('/');
+    let bakeSeq = await waitForInitialBake(page);
+
+    // Uncheck first so we verify switching to dayton_dodge automatically restores seam-free default
+    await page.getByLabel('Keep front face seam-free').uncheck();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
+    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
+    await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
+    const daytonState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(daytonState.keepFrontSeamFree).toBe(true);
+    expect(daytonState.blowholeFace).toBe('bottom');
+    expect(daytonState.poleRollDeg).toBe(270);
+    expect(daytonState.inflationMode).toBe('real_paper');
+    expect(daytonState.showSeamMap).toBe(false);
+
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
+    await page.getByTestId('btn-diagnostics-menu').click();
+
+    // 1. Capture full Dayton Real Paper fold keyframes at normalized 0.0, 0.18, 0.32, 0.50, 0.72, 0.88, 1.0
+    const keyframes: ReadonlyArray<readonly [string, number]> = [
+      ['p000', 0.0],
+      ['p018', 0.9],
+      ['p032', 1.6],
+      ['p050', 2.5],
+      ['p072', 3.6],
+      ['p088', 4.4],
+      ['p100', 5.0],
+    ];
+    for (const [tag, tVal] of keyframes) {
+      await page.evaluate((t) => {
+        (window as unknown as WindowWithHooks).__waterbombTestHooks!.setFoldT(t);
+      }, tVal);
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: `output/e2e-fold-${tag}.png` });
+    }
+
+    // Check underside / blowhole cut-paper view
+    await page.evaluate(() => {
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.setCameraSpherical(26, -34, 0.72);
+    });
+    await page.waitForTimeout(140);
+    await page.screenshot({ path: 'output/render-real-blowhole.png' });
+
+    // Restore default 3/4 view & verify Technical Placement Table ('Standard', '↑ Up', 'Seamless Wall')
+    await page.evaluate(() => {
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.resetCamera();
+    });
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByRole('button', { name: 'Technical Placement Table' }).click();
+    await page.getByRole('button', { name: 'Standard', exact: true }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByRole('button', { name: '↑ Up' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
+    const tiltedState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(tiltedState.blowholeFace).toBe('back');
+    await page.getByRole('button', { name: 'Seamless Wall', exact: true }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByTestId('btn-diagnostics-menu').click();
+
+    // 2. Side-by-Side Map: click UV face on Left Cube canvas -> click Paper Spot on Right Origami canvas -> rotate
+    await page.getByLabel('Keep front face seam-free').uncheck();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByRole('button', { name: 'Pick Faces' }).click();
+    await page.waitForTimeout(240);
+    await expect(page.getByTestId('compare-mapper-hud')).toBeVisible();
+
+    const canvasBox = await page.locator('[data-testid="webgl-viewport"] canvas').boundingBox();
+    expect(canvasBox).not.toBeNull();
+    // Click FRONT (+Z face on Left Source UV Cube: x ~ 18% width, y ~ 54% height)
+    await page.mouse.click(canvasBox!.x + canvasBox!.width * 0.18, canvasBox!.y + canvasBox!.height * 0.54);
+    await page.waitForTimeout(100);
+    // Click Side Wall R (+X face on Right Folded Origami ear center: x ~ 84% width, y ~ 54% height)
+    await page.mouse.click(canvasBox!.x + canvasBox!.width * 0.84, canvasBox!.y + canvasBox!.height * 0.54);
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
+    const afterPairState = await page.evaluate(() =>
+      (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(afterPairState.selectedTargetFace).toBe('front');
+    expect(afterPairState.blowholeFace).toBe('bottom');
+    expect(afterPairState.poleRollDeg).toBe(270);
+    await page.screenshot({ path: 'output/e2e-craft-compare.png' });
+
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
+    await page.getByTestId('btn-diagnostics-menu').click();
+
+    // Spin Cube 90° around pinned paper spot + Rotate Art 90°
+    await page.getByRole('button', { name: 'Spin Cube 90°' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('compare-mapper-hud')).toContainText('90° CW');
+
+    await page.getByRole('button', { name: 'Rotate Art 90°' }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
+    await page.getByTestId('btn-diagnostics-menu').click();
+
+    // Restore upright Seamless Wall & enable Highlight Seam Slits for 2D inspector screenshot
+    await page.getByTestId('btn-diagnostics-menu').click();
+    const tableBtn = page.getByRole('button', { name: 'Technical Placement Table' });
+    if ((await tableBtn.getAttribute('aria-expanded')) !== 'true') {
+      await tableBtn.click();
+    }
+    await page.getByRole('button', { name: 'Standard', exact: true }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByRole('button', { name: 'Seamless Wall', exact: true }).click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.getByTestId('btn-diagnostics-menu').click();
+
+    await page.getByTestId('btn-view-options').click();
+    await page.getByLabel('Highlight Seam Slits').click();
+    await page.getByTestId('btn-view-options').click();
+
+    // 3. 2D Print Sheet Inspector showing open slit paths & live physical placement table
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await page.waitForTimeout(240);
+    await expect(page.getByText('Physical Paper Placement')).toBeVisible();
+    await page.screenshot({ path: 'output/e2e-craft-sheet.png' });
+
+    // Verify 3D WebGL persistence after switching back from Print Sheet (2D)
+    await page.getByRole('button', { name: '3D Cube' }).click();
+    await page.waitForTimeout(220);
+    const postSwitchStats = await computeWebGLFaceStats(page, 64, 0);
+    expect(postSwitchStats.top!.nonBlackPct).toBeGreaterThan(99.5);
+
+    expect(errors).toEqual([]);
+  });
+});

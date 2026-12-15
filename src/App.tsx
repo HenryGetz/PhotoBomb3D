@@ -1,0 +1,2379 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileText,
+  Image as ImageIcon,
+  MoreHorizontal,
+  Pause,
+  Play,
+  Printer,
+  RotateCcw,
+  RotateCw,
+  SlidersHorizontal,
+  Upload,
+} from 'lucide-react';
+import {
+  CUBE_FACE_IDS,
+  FOLD_STAGES,
+  auditExteriorVisibility,
+  cubeFaceUVTo3DPoint,
+  renderForwardCubeFaces,
+  type CubeFaceId,
+  type ExposureAuditReport,
+  type InflationMode,
+  type RgbaBuffer,
+} from './origami/index.ts';
+import {
+  bakeWaterbombSheet,
+  cycleOrientationForSlotTarget,
+  describePaperPlacement,
+  evaluateRoundTripFaces,
+  findOrientationForSlotTarget,
+  generateCalibrationCubeFaces,
+  generateGraticuleGlobePanorama,
+  generateProceduralGrassCubeFaces,
+  sampleTargetTextureAt3D,
+  stepCubeOrientation,
+  type BakeResult,
+  type CubeOrientationStep,
+  type CubeTextureFaces,
+  type EquirectangularRotation,
+  type PoleRollDeg,
+  type RoundTripVerificationReport,
+  type TargetTextureSource,
+} from './baker/index.ts';
+import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.ts';
+import {
+  DEFAULT_FACE_TRANSFORM,
+  applyFaceTransform,
+  extractCrossNetFaces,
+  type CrossNetLayout,
+  type FaceTransformOptions,
+} from './textures/index.ts';
+import {
+  buildVectorCreaseSvg,
+  computePrintLayout,
+  encodeRgbaToPngBytes,
+  generateWaterbombPdf,
+  type CreaseGuideStyle,
+  type PaperFormat,
+} from './export/index.ts';
+import {
+  SheetInspector2D,
+  WaterbombViewport,
+  type ViewportMode,
+  type WaterbombViewerController,
+} from './viewer/index.ts';
+import { MiniCubeNet } from './components/MiniCubeNet.tsx';
+import { CrossNetPreview, FaceThumbnail } from './components/TexturePreviews.tsx';
+
+type InputTab = 'presets' | 'cross' | 'faces' | 'equirectangular';
+type PresetId =
+  | 'calibration'
+  | 'dayton_dodge'
+  | 'grass_procedural'
+  | 'graticule_globe'
+  | 'ref_luhman16b'
+  | 'ref_minerboxes';
+
+async function loadImageElementToRgba(url: string): Promise<RgbaBuffer> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error(`Failed to load image: ${url}`));
+    el.src = url;
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
+  const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return { width: canvas.width, height: canvas.height, data: id.data };
+}
+
+async function fileToRgba(file: File): Promise<RgbaBuffer> {
+  const url = URL.createObjectURL(file);
+  try {
+    return await loadImageElementToRgba(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function buildDiffHeatmapFaces(
+  gt: CubeTextureFaces,
+  sim: CubeTextureFaces,
+): CubeTextureFaces {
+  const out = {} as CubeTextureFaces;
+  for (const face of CUBE_FACE_IDS) {
+    const a = gt[face];
+    const b = sim[face];
+    const w = a.width;
+    const h = a.height;
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const idx = i * 4;
+      const err =
+        (Math.abs(a.data[idx]! - b.data[idx]!) +
+          Math.abs(a.data[idx + 1]! - b.data[idx + 1]!) +
+          Math.abs(a.data[idx + 2]! - b.data[idx + 2]!)) /
+        3;
+      const norm = Math.min(1, err / 64);
+      // Green (low error) -> Yellow -> Red (high error)
+      data[idx] = Math.round(Math.min(255, norm * 2 * 255));
+      data[idx + 1] = Math.round(Math.min(255, (1 - Math.max(0, norm - 0.5) * 2) * 220));
+      data[idx + 2] = 40;
+      data[idx + 3] = Math.round(80 + norm * 170);
+    }
+    out[face] = { width: w, height: h, data };
+  }
+  return out;
+}
+
+export const App: React.FC = () => {
+  // Texture input state
+  const [inputTab, setInputTab] = useState<InputTab>('presets');
+  const [activePreset, setActivePreset] = useState<PresetId>('calibration');
+  const [blowholeFace, setBlowholeFace] = useState<CubeFaceId>(
+    () => findOrientationForSlotTarget('front', 'right').blowholeFace,
+  );
+  const [poleRollDeg, setPoleRollDeg] = useState<PoleRollDeg>(
+    () => findOrientationForSlotTarget('front', 'right').poleRollDeg,
+  );
+  const [keepFrontSeamFree, setKeepFrontSeamFree] = useState(true);
+
+  // 6 individual faces + per-face transforms
+  const [rawFaces, setRawFaces] = useState<CubeTextureFaces>(() =>
+    generateCalibrationCubeFaces(256),
+  );
+  const [faceTransforms, setFaceTransforms] = useState<Record<CubeFaceId, FaceTransformOptions>>({
+    top: { ...DEFAULT_FACE_TRANSFORM },
+    bottom: { ...DEFAULT_FACE_TRANSFORM },
+    front: { ...DEFAULT_FACE_TRANSFORM },
+    back: { ...DEFAULT_FACE_TRANSFORM },
+    left: { ...DEFAULT_FACE_TRANSFORM },
+    right: { ...DEFAULT_FACE_TRANSFORM },
+  });
+
+  // Cross UV Net state
+  const [crossNetRaw, setCrossNetRaw] = useState<RgbaBuffer | null>(null);
+  const [crossLayout, setCrossLayout] = useState<'auto' | CrossNetLayout>('auto');
+  const [crossInsetPct, setCrossInsetPct] = useState(0.25);
+  const [crossOffsetX, setCrossOffsetX] = useState(0);
+  const [crossOffsetY, setCrossOffsetY] = useState(0);
+  const [crossScale, setCrossScale] = useState(1);
+
+  // Equirectangular state
+  const [panoRaw, setPanoRaw] = useState<RgbaBuffer | null>(null);
+  const [panoRot, setPanoRot] = useState<EquirectangularRotation>({
+    yawDeg: 0,
+    pitchDeg: 0,
+    rollDeg: 0,
+  });
+
+  // Direct flat-sheet override (for Ground-Truth PDF References)
+  const [directSheetOverride, setDirectSheetOverride] = useState<RgbaBuffer | null>(null);
+
+  // Simulator & Viewport state
+  const [foldT, setFoldT] = useState<number>(5);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [inflationMode, setInflationMode] = useState<InflationMode>('real_paper');
+  const [explodeLayers, setExplodeLayers] = useState(0);
+  const [showUvOverlay, setShowUvOverlay] = useState(false);
+  const [showCreases3D, setShowCreases3D] = useState(false);
+  const [showSeamMap, setShowSeamMap] = useState(false);
+  const [xrayMode, setXrayMode] = useState(false);
+  const [showGrid3D, setShowGrid3D] = useState(false);
+  const [showDiffHeatmap, setShowDiffHeatmap] = useState(false);
+  const [viewportMode, setViewportMode] = useState<ViewportMode>('simulator');
+  const [syncCompareCameras, setSyncCompareCameras] = useState(false);
+  const [selectedTargetFace, setSelectedTargetFace] = useState<CubeFaceId | null>('front');
+  const [selectedPhysicalSlot, setSelectedPhysicalSlot] = useState<CubeFaceId | null>(null);
+  const [hoveredTargetFace, setHoveredTargetFace] = useState<CubeFaceId | null>(null);
+  const [hoveredPhysicalSlot, setHoveredPhysicalSlot] = useState<CubeFaceId | null>(null);
+  const [lastPickedPane, setLastPickedPane] = useState<'left' | 'right' | null>(null);
+
+  // Progressive-disclosure popovers, drawers & drag-drop states
+  const [showDiagnosticsPopover, setShowDiagnosticsPopover] = useState(false);
+  const [showViewOptionsPopover, setShowViewOptionsPopover] = useState(false);
+  const [showArtworkTuneDrawer, setShowArtworkTuneDrawer] = useState(false);
+  const [showFaceMappingDetails, setShowFaceMappingDetails] = useState(false);
+  const [showFaceFraming, setShowFaceFraming] = useState(false);
+  const [showAdvancedPrint, setShowAdvancedPrint] = useState(false);
+  const [isDraggingDropzone, setIsDraggingDropzone] = useState(false);
+  const [isDraggingViewport, setIsDraggingViewport] = useState(false);
+  const [uploadedLabel, setUploadedLabel] = useState<string | null>(null);
+
+  // Bake & Print Configuration
+  const [paperFormat, setPaperFormat] = useState<PaperFormat>('letter');
+  const [dpi, setDpi] = useState<300 | 600>(300);
+  const [marginMm, setMarginMm] = useState(6.35);
+  const [bleedMm, setBleedMm] = useState(2.5);
+  const [previewSupersample, setPreviewSupersample] = useState<1 | 2>(1);
+  const [creaseStyle, setCreaseStyle] = useState<CreaseGuideStyle>('full');
+  const [creaseOpacity, setCreaseOpacity] = useState(0.75);
+  const [includeDuplexBackGuide, setIncludeDuplexBackGuide] = useState(true);
+  const [includeFooterInstructions, setIncludeFooterInstructions] = useState(true);
+
+  // Computed outputs
+  const [bakeResult, setBakeResult] = useState<BakeResult | null>(null);
+  const [bakeCount, setBakeCount] = useState(0);
+  const [isBaking, setIsBaking] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [verificationReport, setVerificationReport] = useState<RoundTripVerificationReport | null>(
+    null,
+  );
+  const [diffHeatmapFaces, setDiffHeatmapFaces] = useState<CubeTextureFaces | null>(null);
+  const [referenceFacesForCompare, setReferenceFacesForCompare] =
+    useState<CubeTextureFaces | null>(null);
+  const [alignedFacesForCompare, setAlignedFacesForCompare] =
+    useState<CubeTextureFaces | null>(null);
+  const [auditReport, setAuditReport] = useState<ExposureAuditReport>(() =>
+    auditExteriorVisibility(64, false),
+  );
+
+  const viewerCtrlRef = useRef<WaterbombViewerController | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const bakeReqIdRef = useRef(0);
+
+  const printLayout = useMemo(
+    () => computePrintLayout(paperFormat, marginMm, includeFooterInstructions),
+    [paperFormat, marginMm, includeFooterInstructions],
+  );
+
+  // Memoized 6-face artwork after per-face transforms (shared by MiniCubeNet and baker)
+  const transformedFacesForNet = useMemo<CubeTextureFaces | null>(() => {
+    if (directSheetOverride) return null;
+
+    if (
+      inputTab === 'equirectangular' ||
+      (inputTab === 'presets' && activePreset === 'graticule_globe')
+    ) {
+      return null;
+    }
+
+    const baseFaces =
+      inputTab === 'cross' && crossNetRaw
+        ? extractCrossNetFaces(crossNetRaw, {
+            layout: crossLayout,
+            insetPct: crossInsetPct,
+            offsetX: crossOffsetX,
+            offsetY: crossOffsetY,
+            scale: crossScale,
+          })
+        : rawFaces;
+
+    const transformed = {} as CubeTextureFaces;
+    for (const f of CUBE_FACE_IDS) {
+      transformed[f] = applyFaceTransform(baseFaces[f], faceTransforms[f], 256);
+    }
+    return transformed;
+  }, [
+    directSheetOverride,
+    inputTab,
+    activePreset,
+    crossNetRaw,
+    crossLayout,
+    crossInsetPct,
+    crossOffsetX,
+    crossOffsetY,
+    crossScale,
+    rawFaces,
+    faceTransforms,
+  ]);
+
+  // Build active TargetTextureSource from current input mode
+  const activeSource = useMemo<TargetTextureSource | null>(() => {
+    if (directSheetOverride) return null;
+
+    if (
+      inputTab === 'equirectangular' ||
+      (inputTab === 'presets' && activePreset === 'graticule_globe')
+    ) {
+      if (!panoRaw) return null;
+      return { mode: 'equirectangular', panorama: panoRaw, rotation: panoRot };
+    }
+
+    if (!transformedFacesForNet) return null;
+    return { mode: 'cube', faces: transformedFacesForNet, blowholeFace, poleRollDeg };
+  }, [
+    directSheetOverride,
+    inputTab,
+    activePreset,
+    panoRaw,
+    panoRot,
+    transformedFacesForNet,
+    blowholeFace,
+    poleRollDeg,
+  ]);
+
+  const slotAssignments = useMemo(() => {
+    if (!activeSource || activeSource.mode !== 'cube') return undefined;
+    return describePaperPlacement(blowholeFace, poleRollDeg);
+  }, [activeSource, blowholeFace, poleRollDeg]);
+
+  const primaryFrontTargetFace = useMemo<CubeFaceId>(() => {
+    const frontSlot: CubeFaceId = keepFrontSeamFree ? 'right' : 'front';
+    return slotAssignments?.find((s) => s.physicalSlot === frontSlot)?.targetFace ?? 'front';
+  }, [slotAssignments, keepFrontSeamFree]);
+
+  // Preset loader — await async images before flipping activePreset so React batches cleanly
+  const resetFaceTransforms = useCallback(
+    () =>
+      setFaceTransforms({
+        top: { ...DEFAULT_FACE_TRANSFORM },
+        bottom: { ...DEFAULT_FACE_TRANSFORM },
+        front: { ...DEFAULT_FACE_TRANSFORM },
+        back: { ...DEFAULT_FACE_TRANSFORM },
+        left: { ...DEFAULT_FACE_TRANSFORM },
+        right: { ...DEFAULT_FACE_TRANSFORM },
+      }),
+    [],
+  );
+
+  const applySeamlessFrontOrientation = useCallback(() => {
+    const seamless = findOrientationForSlotTarget('front', 'right');
+    setBlowholeFace(seamless.blowholeFace);
+    setPoleRollDeg(seamless.poleRollDeg);
+    setKeepFrontSeamFree(true);
+    setSelectedTargetFace('front');
+    setSelectedPhysicalSlot(null);
+  }, []);
+
+  const selectPreset = useCallback(
+    async (preset: PresetId) => {
+      setUploadedLabel(null);
+      if (preset === 'calibration') {
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateCalibrationCubeFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'grass_procedural') {
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateProceduralGrassCubeFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'graticule_globe') {
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setPanoRaw(generateGraticuleGlobePanorama(1024, 512));
+        setPanoRot({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+      } else if (preset === 'dayton_dodge') {
+        const buf = await loadImageElementToRgba('/presets/dayton-dodge-cube.jpg');
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setCrossNetRaw(buf);
+        setRawFaces(extractCrossNetFaces(buf, { layout: '4x3', insetPct: 0.25 }));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'ref_luhman16b') {
+        const sheet = await loadImageElementToRgba('/references/luhman16b_1024.png');
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(sheet);
+      } else if (preset === 'ref_minerboxes') {
+        const sheet = await loadImageElementToRgba('/references/minerboxes_1024.png');
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(sheet);
+      }
+    },
+    [applySeamlessFrontOrientation, resetFaceTransforms],
+  );
+
+  // Run Web Worker bake whenever activeSource or bake settings change
+  useEffect(() => {
+    if (directSheetOverride) {
+      const folded = renderForwardCubeFaces(directSheetOverride, 128);
+      const audit = auditExteriorVisibility(64, false);
+      setAuditReport(audit);
+      setBakeResult({
+        sheet: directSheetOverride,
+        visibleMask: new Uint8Array(directSheetOverride.width * directSheetOverride.height).fill(1),
+        audit,
+        bleedPx: 0,
+        elapsedMs: 0,
+      });
+      setReferenceFacesForCompare(folded.faces);
+      setAlignedFacesForCompare(folded.faces);
+      setVerificationReport(null);
+      setDiffHeatmapFaces(null);
+      setBakeCount((c) => c + 1);
+      return;
+    }
+
+    if (!activeSource) return;
+
+    const reqId = ++bakeReqIdRef.current;
+    setIsBaking(true);
+
+    const handleComplete = (res: BakeResult) => {
+      if (reqId !== bakeReqIdRef.current) return;
+      setBakeResult(res);
+      setAuditReport(res.audit);
+      setIsBaking(false);
+
+      // Compute expected 6 cube faces + forward-folded verification metrics
+      const simFolded = renderForwardCubeFaces(res.sheet, 128);
+      const expectedFaces = {} as CubeTextureFaces;
+      for (const face of CUBE_FACE_IDS) {
+        const data = new Uint8ClampedArray(128 * 128 * 4);
+        for (let r = 0; r < 128; r++) {
+          const fv = 1 - (r + 0.5) / 128;
+          for (let c = 0; c < 128; c++) {
+            const fu = (c + 0.5) / 128;
+            const p = cubeFaceUVTo3DPoint(face, fu, fv);
+            const [cr, cg, cb, ca] = sampleTargetTextureAt3D(p, activeSource);
+            const idx = (r * 128 + c) * 4;
+            data[idx] = cr;
+            data[idx + 1] = cg;
+            data[idx + 2] = cb;
+            data[idx + 3] = ca;
+          }
+        }
+        expectedFaces[face] = { width: 128, height: 128, data };
+      }
+      setAlignedFacesForCompare(expectedFaces);
+      if (activeSource.mode === 'cube') {
+        const nativeFaces = {} as CubeTextureFaces;
+        const nativeSource: TargetTextureSource = {
+          mode: 'cube',
+          faces: activeSource.faces,
+          blowholeFace: 'bottom',
+          poleRollDeg: 0,
+        };
+        for (const face of CUBE_FACE_IDS) {
+          const data = new Uint8ClampedArray(128 * 128 * 4);
+          for (let r = 0; r < 128; r++) {
+            const fv = 1 - (r + 0.5) / 128;
+            for (let c = 0; c < 128; c++) {
+              const fu = (c + 0.5) / 128;
+              const p = cubeFaceUVTo3DPoint(face, fu, fv);
+              const [cr, cg, cb, ca] = sampleTargetTextureAt3D(p, nativeSource);
+              const idx = (r * 128 + c) * 4;
+              data[idx] = cr;
+              data[idx + 1] = cg;
+              data[idx + 2] = cb;
+              data[idx + 3] = ca;
+            }
+          }
+          nativeFaces[face] = { width: 128, height: 128, data };
+        }
+        setReferenceFacesForCompare(nativeFaces);
+      } else {
+        setReferenceFacesForCompare(expectedFaces);
+      }
+      const report = evaluateRoundTripFaces(expectedFaces, simFolded.faces);
+      setVerificationReport(report);
+      setDiffHeatmapFaces(buildDiffHeatmapFaces(expectedFaces, simFolded.faces));
+      setBakeCount((c) => c + 1);
+    };
+
+    if (typeof Worker !== 'undefined') {
+      if (!workerRef.current) {
+        workerRef.current = new Worker(new URL('./baker/bakeWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+      }
+      const w = workerRef.current;
+      w.onmessage = (ev: MessageEvent<BakeWorkerResponse>) => {
+        handleComplete(ev.data.result);
+      };
+      const req: BakeWorkerRequest = {
+        id: reqId,
+        source: activeSource,
+        options: {
+          resolution: 768,
+          sheetSizeMm: printLayout.sheetMm,
+          bleedMm,
+          supersample: previewSupersample,
+        },
+      };
+      w.postMessage(req);
+    } else {
+      const res = bakeWaterbombSheet(activeSource, {
+        resolution: 768,
+        sheetSizeMm: printLayout.sheetMm,
+        bleedMm,
+        supersample: previewSupersample,
+      });
+      handleComplete(res);
+    }
+  }, [
+    activeSource,
+    directSheetOverride,
+    printLayout.sheetMm,
+    bleedMm,
+    previewSupersample,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, []);
+
+  // Playback animation loop for t in [0, 5]
+  useEffect(() => {
+    if (!isPlaying) return;
+    let prev = performance.now();
+    let raf = 0;
+    const step = (now: number) => {
+      const dt = (now - prev) / 1000;
+      prev = now;
+      setFoldT((cur) => {
+        const next = cur + dt * 0.75;
+        if (next >= 5) {
+          setIsPlaying(false);
+          return 5;
+        }
+        return next;
+      });
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying]);
+
+  // Expose Playwright E2E test hooks
+  useEffect(() => {
+    const api = {
+      selectPreset,
+      setFoldT,
+      setInflationMode,
+      setViewportMode,
+      setExplodeLayers,
+      setShowUvOverlay,
+      setShowCreases3D,
+      setShowSeamMap,
+      setBlowholeFace,
+      setPoleRollDeg: (roll: PoleRollDeg) => {
+        setPoleRollDeg(roll);
+        if (blowholeFace === 'bottom') {
+          setKeepFrontSeamFree(roll === 90 || roll === 270);
+        }
+      },
+      stepOrientation: (move: CubeOrientationStep) => {
+        const next = stepCubeOrientation(blowholeFace, poleRollDeg, move);
+        setBlowholeFace(next.blowholeFace);
+        setPoleRollDeg(next.poleRollDeg);
+        setKeepFrontSeamFree(
+          next.blowholeFace === 'bottom' && (next.poleRollDeg === 90 || next.poleRollDeg === 270),
+        );
+      },
+      setCameraSpherical: (azimDeg: number, elevDeg: number, radius = 0.72) => {
+        viewerCtrlRef.current?.setCameraSpherical(azimDeg, elevDeg, radius);
+      },
+      resetCamera: () => {
+        viewerCtrlRef.current?.resetCamera();
+      },
+      setXrayMode,
+      setShowDiffHeatmap,
+      setSyncCompareCameras,
+      setSelectedTargetFace,
+      setSelectedPhysicalSlot,
+      captureWebGLFaces: (faceSize = 128) => {
+        if (!viewerCtrlRef.current) throw new Error('Viewer controller not ready');
+        return viewerCtrlRef.current.captureOrthographicFacesWebGL(faceSize);
+      },
+      getState: () => ({
+        foldT,
+        isBaking,
+        bakeCount,
+        auditReport,
+        verificationReport,
+        hasBake: !!bakeResult,
+        inflationMode,
+        showSeamMap,
+        blowholeFace,
+        poleRollDeg,
+        keepFrontSeamFree,
+        selectedTargetFace,
+        selectedPhysicalSlot,
+        syncCompareCameras,
+      }),
+    };
+    (window as unknown as Record<string, unknown>).__waterbombTestHooks = api;
+  }, [
+    selectPreset,
+    foldT,
+    isBaking,
+    bakeCount,
+    auditReport,
+    verificationReport,
+    bakeResult,
+    inflationMode,
+    showSeamMap,
+    blowholeFace,
+    poleRollDeg,
+    keepFrontSeamFree,
+    selectedTargetFace,
+    selectedPhysicalSlot,
+    syncCompareCameras,
+  ]);
+
+  // Two-way interactive face <-> paper-slot pairing & per-face art rotation
+  const activeSlotForSelectedTarget = useMemo(() => {
+    if (!slotAssignments || !selectedTargetFace) return null;
+    return slotAssignments.find((s) => s.targetFace === selectedTargetFace) ?? null;
+  }, [slotAssignments, selectedTargetFace]);
+
+  const highlightedPhysicalSlot = useMemo(() => {
+    if (selectedPhysicalSlot) return selectedPhysicalSlot;
+    return activeSlotForSelectedTarget?.physicalSlot ?? null;
+  }, [selectedPhysicalSlot, activeSlotForSelectedTarget]);
+
+  const handleSelectTargetFaceFromUi = useCallback(
+    (face: CubeFaceId) => {
+      setSelectedTargetFace(face);
+      const mappedSlot = slotAssignments?.find((s) => s.targetFace === face)?.physicalSlot ?? null;
+      setSelectedPhysicalSlot(mappedSlot);
+      setLastPickedPane(null);
+    },
+    [slotAssignments],
+  );
+
+  const handleSelectTargetFace = useCallback(
+    (face: CubeFaceId) => {
+      if (
+        viewportMode === 'compare' &&
+        lastPickedPane === 'right' &&
+        selectedPhysicalSlot &&
+        activeSource?.mode === 'cube'
+      ) {
+        const next = findOrientationForSlotTarget(face, selectedPhysicalSlot);
+        setBlowholeFace(next.blowholeFace);
+        setPoleRollDeg(next.poleRollDeg);
+        setSelectedTargetFace(face);
+        if (selectedPhysicalSlot === 'right') setKeepFrontSeamFree(true);
+        else if (selectedPhysicalSlot === 'front') setKeepFrontSeamFree(false);
+        setLastPickedPane(null);
+        return;
+      }
+      setSelectedTargetFace(face);
+      const mappedSlot = slotAssignments?.find((s) => s.targetFace === face)?.physicalSlot ?? null;
+      setSelectedPhysicalSlot(mappedSlot);
+      setLastPickedPane(viewportMode === 'compare' ? 'left' : null);
+    },
+    [viewportMode, lastPickedPane, selectedPhysicalSlot, activeSource, slotAssignments],
+  );
+
+  const handleSelectPhysicalSlot = useCallback(
+    (slot: CubeFaceId) => {
+      if (
+        viewportMode === 'compare' &&
+        lastPickedPane === 'left' &&
+        selectedTargetFace &&
+        activeSource?.mode === 'cube'
+      ) {
+        const next = findOrientationForSlotTarget(selectedTargetFace, slot);
+        setBlowholeFace(next.blowholeFace);
+        setPoleRollDeg(next.poleRollDeg);
+        setSelectedPhysicalSlot(slot);
+        if (slot === 'right') setKeepFrontSeamFree(true);
+        else if (slot === 'front') setKeepFrontSeamFree(false);
+        setLastPickedPane(null);
+        return;
+      }
+      setSelectedPhysicalSlot(slot);
+      const occupant = slotAssignments?.find((s) => s.physicalSlot === slot)?.targetFace ?? null;
+      if (occupant) setSelectedTargetFace(occupant);
+      setLastPickedPane(viewportMode === 'compare' ? 'right' : null);
+    },
+    [viewportMode, lastPickedPane, selectedTargetFace, activeSource, slotAssignments],
+  );
+
+  const handleRotateSelectedArt90 = useCallback(() => {
+    const faceToSpin = selectedTargetFace ?? 'front';
+    setFaceTransforms((prev) => ({
+      ...prev,
+      [faceToSpin]: {
+        ...prev[faceToSpin],
+        rotateDeg: (((prev[faceToSpin].rotateDeg + 90) % 360) as 0 | 90 | 180 | 270),
+      },
+    }));
+  }, [selectedTargetFace]);
+
+  const handleCycleCubeInSlot90 = useCallback(() => {
+    if (!slotAssignments) return;
+    const target = selectedTargetFace ?? 'front';
+    const slot = selectedPhysicalSlot ?? slotAssignments.find((s) => s.targetFace === target)?.physicalSlot ?? 'front';
+    const next = cycleOrientationForSlotTarget(target, slot, blowholeFace, poleRollDeg);
+    setBlowholeFace(next.blowholeFace);
+    setPoleRollDeg(next.poleRollDeg);
+  }, [slotAssignments, selectedTargetFace, selectedPhysicalSlot, blowholeFace, poleRollDeg]);
+
+  const bakeInBackgroundWorker = useCallback(
+    (source: TargetTextureSource, options: { resolution: number; sheetSizeMm: number; bleedMm: number; supersample: 1 | 2 }) =>
+      new Promise<BakeResult>((resolve, reject) => {
+        if (typeof Worker === 'undefined') {
+          resolve(bakeWaterbombSheet(source, options));
+          return;
+        }
+        const worker = new Worker(new URL('./baker/bakeWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        worker.onmessage = (ev: MessageEvent<BakeWorkerResponse>) => {
+          worker.terminate();
+          resolve(ev.data.result);
+        };
+        worker.onerror = (err) => {
+          worker.terminate();
+          reject(new Error(err.message || 'Export worker failed'));
+        };
+        const req: BakeWorkerRequest = { id: Date.now(), source, options };
+        worker.postMessage(req);
+      }),
+    [],
+  );
+
+  // High-DPI Print Export handlers
+  const bakeAtExportResolution = useCallback(
+    async (targetPx: number): Promise<RgbaBuffer> => {
+      if (directSheetOverride) return directSheetOverride;
+      if (!activeSource) throw new Error('No texture source loaded');
+      const res = await bakeInBackgroundWorker(activeSource, {
+        resolution: targetPx,
+        sheetSizeMm: printLayout.sheetMm,
+        bleedMm,
+        supersample: 2,
+      });
+      return res.sheet;
+    },
+    [directSheetOverride, activeSource, printLayout.sheetMm, bleedMm, bakeInBackgroundWorker],
+  );
+
+  const handleExportPdf = useCallback(
+    async (overrideSource?: TargetTextureSource, overrideTitle?: string, filename?: string) => {
+      setIsExporting(true);
+      try {
+        const targetPx = Math.min(4096, Math.round(printLayout.sheetIn * dpi));
+        const sheet = overrideSource
+          ? (
+              await bakeInBackgroundWorker(overrideSource, {
+                resolution: Math.min(2048, targetPx),
+                sheetSizeMm: printLayout.sheetMm,
+                bleedMm,
+                supersample: 1,
+              })
+            ).sheet
+          : await bakeAtExportResolution(targetPx);
+
+        const pngBytes = await encodeRgbaToPngBytes(sheet);
+        const { pdfBytes } = await generateWaterbombPdf(pngBytes, {
+          paper: paperFormat,
+          dpi,
+          marginMm,
+          creaseStyle: overrideSource ? 'full' : creaseStyle,
+          creaseOpacity,
+          includeDuplexBackGuide,
+          includeFooterInstructions,
+          title: overrideTitle,
+        });
+        downloadBlob(
+          new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
+          filename ?? `photobomb3d-${paperFormat}-${dpi}dpi.pdf`,
+        );
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [
+      printLayout.sheetIn,
+      printLayout.sheetMm,
+      dpi,
+      bleedMm,
+      bakeInBackgroundWorker,
+      bakeAtExportResolution,
+      paperFormat,
+      marginMm,
+      creaseStyle,
+      creaseOpacity,
+      includeDuplexBackGuide,
+      includeFooterInstructions,
+    ],
+  );
+
+  const handlePrintCalibrationCube = useCallback(() => {
+    const calFaces = generateCalibrationCubeFaces(256);
+    void handleExportPdf(
+      { mode: 'cube', faces: calFaces, blowholeFace: 'bottom' },
+      'PhotoBomb3D Physical Calibration Cube — Reference Verification Sheet',
+      `photobomb3d-calibration-cube-${paperFormat}.pdf`,
+    );
+  }, [handleExportPdf, paperFormat]);
+
+  const handleExportImage = useCallback(
+    async (mime: 'image/png' | 'image/jpeg') => {
+      setIsExporting(true);
+      try {
+        const targetPx = Math.min(4096, Math.round(printLayout.sheetIn * dpi));
+        const sheet = await bakeAtExportResolution(targetPx);
+        const canvas = document.createElement('canvas');
+        canvas.width = sheet.width;
+        canvas.height = sheet.height;
+        const ctx = canvas.getContext('2d')!;
+        ctx.putImageData(
+          new ImageData(new Uint8ClampedArray(sheet.data), sheet.width, sheet.height),
+          0,
+          0,
+        );
+        const blob = await new Promise<Blob>((resolve) =>
+          canvas.toBlob((b) => resolve(b!), mime, 0.96),
+        );
+        const ext = mime === 'image/png' ? 'png' : 'jpg';
+        downloadBlob(blob, `photobomb3d-${sheet.width}px.${ext}`);
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [printLayout.sheetIn, dpi, bakeAtExportResolution],
+  );
+
+  const handleExportSvg = useCallback(() => {
+    const svg = buildVectorCreaseSvg(1000, {
+      style: creaseStyle === 'none' ? 'full' : creaseStyle,
+      opacity: creaseOpacity,
+    });
+    downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), 'photobomb3d-creases.svg');
+  }, [creaseStyle, creaseOpacity]);
+
+  const handleFaceUpload = async (face: CubeFaceId, file: File) => {
+    const buf = await fileToRgba(file);
+    setDirectSheetOverride(null);
+    if (inputTab === 'cross' && crossNetRaw) {
+      const extracted = extractCrossNetFaces(crossNetRaw, {
+        layout: crossLayout,
+        insetPct: crossInsetPct,
+        offsetX: crossOffsetX,
+        offsetY: crossOffsetY,
+        scale: crossScale,
+      });
+      setRawFaces({ ...extracted, [face]: buf });
+      setInputTab('faces');
+    } else {
+      setRawFaces((prev) => ({ ...prev, [face]: buf }));
+    }
+    setUploadedLabel('Custom 6 Faces');
+  };
+
+  const handleSmartDropFiles = useCallback(async (fileList: FileList | readonly File[]) => {
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name),
+    );
+    if (files.length === 0) return;
+
+    if (files.length >= 6) {
+      const decoded = await Promise.all(
+        files.slice(0, 6).map(async (f) => ({ name: f.name.toLowerCase(), buf: await fileToRgba(f) })),
+      );
+      const nextFaces = { ...rawFaces };
+      const assigned = new Set<CubeFaceId>();
+      const unmatched: RgbaBuffer[] = [];
+      for (const item of decoded) {
+        const hit = CUBE_FACE_IDS.find((id) => !assigned.has(id) && item.name.includes(id));
+        if (hit) {
+          nextFaces[hit] = item.buf;
+          assigned.add(hit);
+        } else {
+          unmatched.push(item.buf);
+        }
+      }
+      for (const id of CUBE_FACE_IDS) {
+        if (!assigned.has(id) && unmatched.length > 0) {
+          nextFaces[id] = unmatched.shift()!;
+        }
+      }
+      setDirectSheetOverride(null);
+      setRawFaces(nextFaces);
+      resetFaceTransforms();
+      applySeamlessFrontOrientation();
+      setInputTab('faces');
+      setUploadedLabel(`${files.length} face images`);
+      return;
+    }
+
+    const file = files[0]!;
+    const buf = await fileToRgba(file);
+    setDirectSheetOverride(null);
+    resetFaceTransforms();
+    setUploadedLabel(file.name);
+    const aspect = buf.width / Math.max(1, buf.height);
+    if (aspect >= 1.7 && aspect <= 2.35) {
+      setPanoRaw(buf);
+      setInputTab('equirectangular');
+    } else {
+      setCrossNetRaw(buf);
+      applySeamlessFrontOrientation();
+      setInputTab('cross');
+    }
+  }, [rawFaces, applySeamlessFrontOrientation, resetFaceTransforms]);
+
+  const currentStageIndex = FOLD_STAGES.reduce(
+    (bestIdx, s, idx) => (Math.abs(s.t - foldT) < Math.abs(FOLD_STAGES[bestIdx]!.t - foldT) ? idx : bestIdx),
+    0,
+  );
+  const plainFoldCaptions: readonly string[] = [
+    'Step 1 of 6: Flat printable sheet',
+    'Step 2 of 6: Collapse sides into triangle base',
+    'Step 3 of 6: Fold corners up to point',
+    'Step 4 of 6: Fold side points inward',
+    'Step 5 of 6: Tuck flaps inside pockets',
+    'Step 6 of 6: Inflated cube',
+  ];
+  const activeFace: CubeFaceId = selectedTargetFace ?? 'front';
+
+  return (
+    <div className="app-shell">
+      {/* Minimal Top Bar */}
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand-mark" aria-hidden="true">
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 2.5 20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" />
+              <path d="M3.5 7.25 12 12l8.5-4.75" />
+              <path d="M12 12v9.5" />
+            </svg>
+          </div>
+          <div className="brand-title">PhotoBomb3D</div>
+        </div>
+
+        <div className="topbar-center">
+          <div className="segmented" role="tablist" aria-label="Workspace View">
+            <button
+              type="button"
+              className={`segmented-btn ${viewportMode !== 'sheet' ? 'active' : ''}`}
+              onClick={() => setViewportMode('simulator')}
+            >
+              3D Cube
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${viewportMode === 'sheet' ? 'active' : ''}`}
+              onClick={() => setViewportMode('sheet')}
+            >
+              Print Sheet (2D)
+            </button>
+          </div>
+        </div>
+
+        <div className="topbar-right">
+          <div className="popover-wrap">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setShowViewOptionsPopover(false);
+                setShowDiagnosticsPopover((v) => !v);
+              }}
+              aria-expanded={showDiagnosticsPopover}
+              data-testid="btn-diagnostics-menu"
+              title="Diagnostics, Side-by-Side Compare, and Calibration Sheet"
+            >
+              <MoreHorizontal size={14} />
+              <span>Diagnostics</span>
+            </button>
+
+            {showDiagnosticsPopover && (
+              <div
+                className="popover-panel"
+                data-testid="diagnostics-popover"
+                style={{ maxHeight: 'calc(100vh - 70px)', overflowY: 'auto' }}
+              >
+                <div className="section-title">Verification Telemetry</div>
+                <span className="badge badge-ok" data-testid="audit-badge">
+                  <CheckCircle2 size={13} />
+                  Front {auditReport.overallFrontCoveragePct.toFixed(1)}% · Back Exposed{' '}
+                  {auditReport.overallBackExposurePct.toFixed(2)}%
+                </span>
+                {verificationReport && (
+                  <span className="badge badge-accent" data-testid="ssim-badge">
+                    SSIM {(verificationReport.meanSsim * 100).toFixed(1)}% ·{' '}
+                    {verificationReport.allIdenticalOrientation ? 'Orientation OK' : 'Oriented'}
+                  </span>
+                )}
+                <div
+                  style={{
+                    borderTop: '1px solid var(--border)',
+                    paddingTop: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'));
+                      setShowDiagnosticsPopover(false);
+                    }}
+                  >
+                    Side-by-Side Map &amp; Diff
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      handlePrintCalibrationCube();
+                      setShowDiagnosticsPopover(false);
+                    }}
+                    disabled={isExporting}
+                    data-testid="btn-print-calibration"
+                  >
+                    <Printer size={13} />
+                    Print Calibration Cube
+                  </button>
+                </div>
+
+                {activeSource?.mode === 'cube' && (
+                  <>
+                    <button
+                      type="button"
+                      className="disclosure-btn"
+                      onClick={() => setShowFaceMappingDetails((v) => !v)}
+                      aria-expanded={showFaceMappingDetails}
+                    >
+                      <span>Technical Placement Table</span>
+                      {showFaceMappingDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </button>
+
+                    {showFaceMappingDetails && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 2 }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4 }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${blowholeFace === 'bottom' && poleRollDeg === 0 && !keepFrontSeamFree ? 'active-pill' : ''}`}
+                            style={{ fontSize: 10, padding: '3px 5px' }}
+                            onClick={() => {
+                              setBlowholeFace('bottom');
+                              setPoleRollDeg(0);
+                              setKeepFrontSeamFree(false);
+                              setSelectedPhysicalSlot(null);
+                            }}
+                          >
+                            Standard
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${blowholeFace === 'bottom' && poleRollDeg === 270 ? 'active-pill' : ''}`}
+                            style={{ fontSize: 10, padding: '3px 5px' }}
+                            onClick={() => {
+                              const next = findOrientationForSlotTarget('front', 'right');
+                              setBlowholeFace(next.blowholeFace);
+                              setPoleRollDeg(next.poleRollDeg);
+                              setKeepFrontSeamFree(true);
+                              setSelectedPhysicalSlot(null);
+                            }}
+                          >
+                            Seamless Wall
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${blowholeFace === 'back' && poleRollDeg === 0 ? 'active-pill' : ''}`}
+                            style={{ fontSize: 10, padding: '3px 5px' }}
+                            onClick={() => {
+                              const next = findOrientationForSlotTarget('front', 'top');
+                              setBlowholeFace(next.blowholeFace);
+                              setPoleRollDeg(next.poleRollDeg);
+                              setKeepFrontSeamFree(false);
+                              setSelectedPhysicalSlot(null);
+                            }}
+                          >
+                            Top Center
+                          </button>
+                        </div>
+
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
+                          {(
+                            [
+                              ['pitch_up', '↑ Up'],
+                              ['pitch_down', '↓ Down'],
+                              ['turn_left', '← Left'],
+                              ['turn_right', '→ Right'],
+                              ['roll_cw', '↻ Spin'],
+                            ] as const satisfies ReadonlyArray<readonly [CubeOrientationStep, string]>
+                          ).map(([move, label]) => (
+                            <button
+                              key={move}
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ fontSize: 10, padding: '3px 2px', justifyContent: 'center' }}
+                              onClick={() => {
+                                const next = stepCubeOrientation(blowholeFace, poleRollDeg, move);
+                                setBlowholeFace(next.blowholeFace);
+                                setPoleRollDeg(next.poleRollDeg);
+                                setKeepFrontSeamFree(
+                                  next.blowholeFace === 'bottom' &&
+                                    (next.poleRollDeg === 90 || next.poleRollDeg === 270),
+                                );
+                                setSelectedPhysicalSlot(null);
+                              }}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {slotAssignments && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 3,
+                              padding: 6,
+                              borderRadius: 6,
+                              border: '1px solid var(--border)',
+                              background: 'rgba(255,255,255,0.025)',
+                              fontSize: 10,
+                            }}
+                          >
+                            {slotAssignments.map((slot) => (
+                              <div
+                                key={slot.physicalSlot}
+                                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
+                              >
+                                <span style={{ color: 'var(--text-muted)' }}>{slot.physicalLabel}</span>
+                                <button
+                                  type="button"
+                                  title={`Place ${slot.targetFace} on an uncut side wall`}
+                                  style={{
+                                    background: 'transparent',
+                                    border: 'none',
+                                    padding: 0,
+                                    cursor: 'pointer',
+                                    color: 'var(--text)',
+                                    fontFamily: 'var(--mono)',
+                                    fontWeight: 600,
+                                  }}
+                                  onClick={() => {
+                                    const targetSlot = slot.physicalSlot === 'right' ? 'top' : 'right';
+                                    const next = findOrientationForSlotTarget(slot.targetFace, targetSlot);
+                                    setBlowholeFace(next.blowholeFace);
+                                    setPoleRollDeg(next.poleRollDeg);
+                                    setKeepFrontSeamFree(targetSlot === 'right');
+                                    setSelectedPhysicalSlot(null);
+                                  }}
+                                >
+                                  {slot.targetFace.toUpperCase()}
+                                  {slot.rotationLabel !== 'Upright' ? ` (${slot.rotationLabel})` : ''}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void handleExportPdf()}
+            disabled={isExporting}
+            data-testid="btn-export-pdf"
+          >
+            <Download size={13} />
+            {isExporting ? 'Exporting…' : 'Print / Export PDF'}
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        {/* Guided 3-Step Left Sidebar */}
+        <aside className="sidebar" data-testid="guided-sidebar">
+          {/* Step 1: Artwork */}
+          <div className="section">
+            <div className="section-title">
+              <span>Artwork</span>
+              {isBaking && <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Updating…</span>}
+            </div>
+
+            <label
+              className={`dropzone ${isDraggingDropzone ? 'drag-active' : ''}`}
+              data-testid="artwork-dropzone"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingDropzone(true);
+              }}
+              onDragLeave={() => setIsDraggingDropzone(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingDropzone(false);
+                if (e.dataTransfer.files.length > 0) {
+                  void handleSmartDropFiles(e.dataTransfer.files);
+                }
+              }}
+            >
+              <Upload size={17} />
+              <div style={{ color: 'var(--text)', fontWeight: 600 }}>
+                Drop cube net, 360° map, or 6 images
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {uploadedLabel ? `Loaded: ${uploadedLabel}` : 'Click to upload or drop onto the cube'}
+              </div>
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                data-testid="artwork-file-input"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleSmartDropFiles(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+              />
+            </label>
+
+            <div className="field-row">
+              <span className="field-label">Sample</span>
+              <select
+                aria-label="Load sample"
+                value={inputTab === 'presets' ? activePreset : ''}
+                onChange={(e) => {
+                  const val = e.target.value as PresetId;
+                  if (val) void selectPreset(val);
+                }}
+                style={{ maxWidth: 185 }}
+              >
+                {inputTab !== 'presets' && <option value="">Custom upload</option>}
+                <option value="calibration">Calibration Cube</option>
+                <option value="dayton_dodge">Dayton Head Cube</option>
+                <option value="grass_procedural">Grass Block</option>
+                <option value="graticule_globe">Graticule Globe</option>
+                <option value="ref_luhman16b">Ref: Luhman 16B</option>
+                <option value="ref_minerboxes">Ref: Miner Boxes</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              className="disclosure-btn"
+              onClick={() => setShowArtworkTuneDrawer((v) => !v)}
+              aria-expanded={showArtworkTuneDrawer}
+            >
+              <span>Adjust Input Layout</span>
+              {showArtworkTuneDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+
+            {showArtworkTuneDrawer && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+                <div className="tab-row" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                  <button
+                    type="button"
+                    className={`tab-btn ${inputTab === 'cross' ? 'active' : ''}`}
+                    onClick={() => setInputTab('cross')}
+                  >
+                    Cross Net
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${inputTab === 'faces' ? 'active' : ''}`}
+                    onClick={() => setInputTab('faces')}
+                  >
+                    6 Faces
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${inputTab === 'equirectangular' ? 'active' : ''}`}
+                    onClick={() => setInputTab('equirectangular')}
+                  >
+                    360° Map
+                  </button>
+                </div>
+
+                {inputTab === 'cross' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {crossNetRaw && (
+                      <CrossNetPreview
+                        buffer={crossNetRaw}
+                        layout={crossLayout}
+                        insetPct={crossInsetPct}
+                        offsetX={crossOffsetX}
+                        offsetY={crossOffsetY}
+                        scale={crossScale}
+                      />
+                    )}
+                    <div className="field-row">
+                      <span className="field-label">Net Layout</span>
+                      <select
+                        value={crossLayout}
+                        onChange={(e) => setCrossLayout(e.target.value as 'auto' | CrossNetLayout)}
+                      >
+                        <option value="auto">Auto-Detect</option>
+                        <option value="4x3">4×3 Horizontal</option>
+                        <option value="3x4">3×4 Vertical</option>
+                      </select>
+                    </div>
+                    <div className="field-row">
+                      <span className="field-label">Cell Trim Inset</span>
+                      <span className="field-val">{crossInsetPct.toFixed(2)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={4}
+                      step={0.05}
+                      value={crossInsetPct}
+                      onChange={(e) => setCrossInsetPct(Number(e.target.value))}
+                    />
+                    <div className="field-row">
+                      <span className="field-label">Grid Scale</span>
+                      <span className="field-val">{crossScale.toFixed(3)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.85}
+                      max={1.15}
+                      step={0.005}
+                      value={crossScale}
+                      onChange={(e) => setCrossScale(Number(e.target.value))}
+                    />
+                    <div className="field-row">
+                      <span className="field-label">Grid Offset X / Y</span>
+                      <span className="field-val">
+                        {(crossOffsetX * 100).toFixed(1)}% / {(crossOffsetY * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <input
+                        type="range"
+                        min={-0.1}
+                        max={0.1}
+                        step={0.005}
+                        value={crossOffsetX}
+                        aria-label="Cross Grid Offset X"
+                        onChange={(e) => setCrossOffsetX(Number(e.target.value))}
+                      />
+                      <input
+                        type="range"
+                        min={-0.1}
+                        max={0.1}
+                        step={0.005}
+                        value={crossOffsetY}
+                        aria-label="Cross Grid Offset Y"
+                        onChange={(e) => setCrossOffsetY(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {inputTab === 'faces' && (
+                  <div className="face-slots">
+                    {CUBE_FACE_IDS.map((face) => (
+                      <div
+                        className="face-slot"
+                        key={face}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const f = e.dataTransfer.files?.[0];
+                          if (f) void handleFaceUpload(face, f);
+                        }}
+                      >
+                        <div className="face-slot-header">
+                          <span>{face}</span>
+                          <label style={{ cursor: 'pointer', color: 'var(--text)' }}>
+                            Upload
+                            <input
+                              type="file"
+                              accept="image/*"
+                              style={{ display: 'none' }}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) void handleFaceUpload(face, f);
+                              }}
+                            />
+                          </label>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <FaceThumbnail
+                            buffer={applyFaceTransform(rawFaces[face], faceTransforms[face], 64)}
+                            size={38}
+                          />
+                          <div className="face-slot-actions" style={{ flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                setFaceTransforms((prev) => ({
+                                  ...prev,
+                                  [face]: {
+                                    ...prev[face],
+                                    rotateDeg: (((prev[face].rotateDeg + 90) % 360) as 0 | 90 | 180 | 270),
+                                  },
+                                }))
+                              }
+                            >
+                              <RotateCw size={10} />
+                              {faceTransforms[face].rotateDeg}°
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${faceTransforms[face].flipH ? 'active-pill' : ''}`}
+                              onClick={() =>
+                                setFaceTransforms((prev) => ({
+                                  ...prev,
+                                  [face]: { ...prev[face], flipH: !prev[face].flipH },
+                                }))
+                              }
+                            >
+                              Flip
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {inputTab === 'equirectangular' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(['yawDeg', 'pitchDeg', 'rollDeg'] as const).map((axis) => (
+                      <div key={axis}>
+                        <div className="field-row">
+                          <span className="field-label">{axis.replace('Deg', '').toUpperCase()}</span>
+                          <span className="field-val">{panoRot[axis]}°</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={1}
+                          value={panoRot[axis]}
+                          onChange={(e) =>
+                            setPanoRot((prev) => ({ ...prev, [axis]: Number(e.target.value) }))
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Step 2: Orientation & mapping */}
+          <div className="section">
+            <div className="section-title">
+              <span>Orientation &amp; mapping</span>
+              {transformedFacesForNet && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 500,
+                    color: 'var(--text-muted)',
+                    textTransform: 'capitalize',
+                  }}
+                >
+                  {activeFace}
+                  {faceTransforms[activeFace].rotateDeg !== 0
+                    ? ` · ${faceTransforms[activeFace].rotateDeg}°`
+                    : ''}
+                </span>
+              )}
+            </div>
+
+            {transformedFacesForNet ? (
+              <>
+                <MiniCubeNet
+                  faces={transformedFacesForNet}
+                  slotAssignments={slotAssignments}
+                  selectedFace={selectedTargetFace}
+                  blowholeFace={blowholeFace}
+                  frontFace={primaryFrontTargetFace}
+                  onSelectFace={handleSelectTargetFaceFromUi}
+                />
+
+                <div className="face-action-bar">
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${primaryFrontTargetFace === activeFace ? 'active-pill' : ''}`}
+                    title="Place this face onto the front viewing surface"
+                    onClick={() => {
+                      const next = findOrientationForSlotTarget(
+                        activeFace,
+                        keepFrontSeamFree ? 'right' : 'front',
+                      );
+                      setBlowholeFace(next.blowholeFace);
+                      setPoleRollDeg(next.poleRollDeg);
+                      setSelectedPhysicalSlot(null);
+                    }}
+                  >
+                    Set Front
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Rotate the selected face artwork 90° clockwise"
+                    onClick={handleRotateSelectedArt90}
+                  >
+                    <RotateCw size={11} />
+                    Rotate 90°
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${blowholeFace === activeFace ? 'active-pill' : ''}`}
+                    title="Move the small inflation hole onto this face"
+                    onClick={() => {
+                      setBlowholeFace(activeFace);
+                      setSelectedPhysicalSlot(null);
+                    }}
+                  >
+                    Blowhole
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${faceTransforms[activeFace].flipH ? 'active-pill' : ''}`}
+                    title="Mirror the selected face artwork horizontally"
+                    onClick={() =>
+                      setFaceTransforms((prev) => ({
+                        ...prev,
+                        [activeFace]: { ...prev[activeFace], flipH: !prev[activeFace].flipH },
+                      }))
+                    }
+                  >
+                    Flip
+                  </button>
+                  <label
+                    className="btn btn-sm"
+                    style={{ cursor: 'pointer' }}
+                    title={`Replace image for ${activeFace} face`}
+                  >
+                    <Upload size={11} />
+                    Replace
+                    <input
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleFaceUpload(activeFace, f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
+                    title="Visually pair cube faces onto the origami side by side"
+                    onClick={() => setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'))}
+                  >
+                    Pick Faces
+                  </button>
+                </div>
+
+                <label
+                  className="field-row"
+                  style={{ cursor: 'pointer' }}
+                  title="Moves the front image onto an uncut seamless side wall so no pocket slits cross it"
+                >
+                  <span className="field-label" style={{ color: 'var(--text)' }}>
+                    Keep front face seam-free
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={keepFrontSeamFree}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        const hero = primaryFrontTargetFace;
+                        const next = findOrientationForSlotTarget(hero, 'right');
+                        setBlowholeFace(next.blowholeFace);
+                        setPoleRollDeg(next.poleRollDeg);
+                        setKeepFrontSeamFree(true);
+                      } else {
+                        setBlowholeFace('bottom');
+                        setPoleRollDeg(0);
+                        setKeepFrontSeamFree(false);
+                      }
+                      setSelectedPhysicalSlot(null);
+                    }}
+                  />
+                </label>
+
+                <div
+                  className="field-row"
+                  title="Choose which face has the small paper inflation hole (hidden on the bottom by default)"
+                >
+                  <span className="field-label">Blowhole Placement</span>
+                  <select
+                    aria-label="Blowhole Placement"
+                    value={blowholeFace}
+                    onChange={(e) => {
+                      setBlowholeFace(e.target.value as CubeFaceId);
+                      setSelectedPhysicalSlot(null);
+                    }}
+                  >
+                    {CUBE_FACE_IDS.map((f) => (
+                      <option key={f} value={f}>
+                        {f.charAt(0).toUpperCase() + f.slice(1)} {f === 'bottom' ? '(Default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {(inputTab === 'cross' || inputTab === 'faces') && (
+                  <>
+                    <button
+                      type="button"
+                      className="disclosure-btn"
+                      onClick={() => setShowFaceFraming((v) => !v)}
+                      aria-expanded={showFaceFraming}
+                    >
+                      <span>Adjust framing ({activeFace})</span>
+                      {showFaceFraming ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </button>
+
+                    {showFaceFraming && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 2 }}>
+                        <div className="field-row">
+                          <span className="field-label">Zoom</span>
+                          <span className="field-val">{faceTransforms[activeFace].zoom.toFixed(2)}×</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={2}
+                          step={0.02}
+                          value={faceTransforms[activeFace].zoom}
+                          aria-label="Face zoom"
+                          onChange={(e) =>
+                            setFaceTransforms((prev) => ({
+                              ...prev,
+                              [activeFace]: { ...prev[activeFace], zoom: Number(e.target.value) },
+                            }))
+                          }
+                        />
+                        <div className="field-row">
+                          <span className="field-label">Pan X / Y</span>
+                          <span className="field-val">
+                            {(faceTransforms[activeFace].panX * 100).toFixed(0)}% /{' '}
+                            {(faceTransforms[activeFace].panY * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                          <input
+                            type="range"
+                            min={-0.35}
+                            max={0.35}
+                            step={0.01}
+                            value={faceTransforms[activeFace].panX}
+                            aria-label="Face pan X"
+                            onChange={(e) =>
+                              setFaceTransforms((prev) => ({
+                                ...prev,
+                                [activeFace]: { ...prev[activeFace], panX: Number(e.target.value) },
+                              }))
+                            }
+                          />
+                          <input
+                            type="range"
+                            min={-0.35}
+                            max={0.35}
+                            step={0.01}
+                            value={faceTransforms[activeFace].panY}
+                            aria-label="Face pan Y"
+                            onChange={(e) =>
+                              setFaceTransforms((prev) => ({
+                                ...prev,
+                                [activeFace]: { ...prev[activeFace], panY: Number(e.target.value) },
+                              }))
+                            }
+                          />
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${faceTransforms[activeFace].flipV ? 'active-pill' : ''}`}
+                            onClick={() =>
+                              setFaceTransforms((prev) => ({
+                                ...prev,
+                                [activeFace]: { ...prev[activeFace], flipV: !prev[activeFace].flipV },
+                              }))
+                            }
+                          >
+                            Flip V
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setFaceTransforms((prev) => ({
+                                ...prev,
+                                [activeFace]: { ...DEFAULT_FACE_TRANSFORM },
+                              }))
+                            }
+                          >
+                            Reset Face
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                {directSheetOverride
+                  ? 'Pre-baked origami sheet loaded directly.'
+                  : 'Use Adjust Input Layout above to rotate the 360° sphere.'}
+              </div>
+            )}
+          </div>
+
+          {/* Step 3: Print setup */}
+          <div className="section">
+            <div className="section-title">
+              <span>Print setup</span>
+            </div>
+
+            <div className="field-row">
+              <span className="field-label">Paper Size</span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`segmented-btn ${paperFormat === 'letter' ? 'active' : ''}`}
+                  style={{ padding: '3px 9px', fontSize: 11 }}
+                  onClick={() => setPaperFormat('letter')}
+                >
+                  US Letter
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${paperFormat === 'a4' ? 'active' : ''}`}
+                  style={{ padding: '3px 9px', fontSize: 11 }}
+                  onClick={() => setPaperFormat('a4')}
+                >
+                  A4
+                </button>
+              </div>
+            </div>
+
+            <label className="field-row" style={{ cursor: 'pointer' }}>
+              <span className="field-label" style={{ color: 'var(--text)' }}>
+                Print Fold Lines
+              </span>
+              <input
+                type="checkbox"
+                checked={creaseStyle !== 'none'}
+                onChange={(e) => setCreaseStyle(e.target.checked ? 'full' : 'none')}
+              />
+            </label>
+
+            <button
+              type="button"
+              className="disclosure-btn"
+              onClick={() => setShowAdvancedPrint((v) => !v)}
+              aria-expanded={showAdvancedPrint}
+            >
+              <span>Advanced Print Settings</span>
+              {showAdvancedPrint ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+
+            {showAdvancedPrint && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+                <div className="field-row">
+                  <span className="field-label">Print DPI</span>
+                  <select value={dpi} onChange={(e) => setDpi(Number(e.target.value) as 300 | 600)}>
+                    <option value={300}>300 DPI</option>
+                    <option value={600}>600 DPI</option>
+                  </select>
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Safe Margin</span>
+                  <span className="field-val">{marginMm.toFixed(1)} mm</span>
+                </div>
+                <input
+                  type="range"
+                  min={3}
+                  max={15}
+                  step={0.5}
+                  value={marginMm}
+                  onChange={(e) => setMarginMm(Number(e.target.value))}
+                />
+
+                <div className="field-row">
+                  <span className="field-label">Seam &amp; Pocket Bleed</span>
+                  <span className="field-val">{bleedMm.toFixed(1)} mm</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={5}
+                  step={0.25}
+                  value={bleedMm}
+                  onChange={(e) => setBleedMm(Number(e.target.value))}
+                />
+
+                <div className="field-row">
+                  <span className="field-label">Crease Guide Style</span>
+                  <select
+                    value={creaseStyle}
+                    onChange={(e) => setCreaseStyle(e.target.value as CreaseGuideStyle)}
+                  >
+                    <option value="none">None (Cut Border Only)</option>
+                    <option value="ticks">Edge Ticks Only</option>
+                    <option value="subtle">Subtle Creases</option>
+                    <option value="full">Full M/V Dashed</option>
+                  </select>
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Guide Opacity</span>
+                  <span className="field-val">{Math.round(creaseOpacity * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.05}
+                  value={creaseOpacity}
+                  onChange={(e) => setCreaseOpacity(Number(e.target.value))}
+                />
+
+                <div className="field-row">
+                  <span className="field-label">Preview Sampling</span>
+                  <select
+                    value={previewSupersample}
+                    onChange={(e) => setPreviewSupersample(Number(e.target.value) as 1 | 2)}
+                  >
+                    <option value={1}>Fast (1×)</option>
+                    <option value={2}>High (2×)</option>
+                  </select>
+                </div>
+
+                <label className="field-row" style={{ cursor: 'pointer' }}>
+                  <span className="field-label">Duplex Page 2 Back-Side Guide</span>
+                  <input
+                    type="checkbox"
+                    checked={includeDuplexBackGuide}
+                    onChange={(e) => setIncludeDuplexBackGuide(e.target.checked)}
+                  />
+                </label>
+
+                <label className="field-row" style={{ cursor: 'pointer' }}>
+                  <span className="field-label">Margin Folding Instructions</span>
+                  <input
+                    type="checkbox"
+                    checked={includeFooterInstructions}
+                    onChange={(e) => setIncludeFooterInstructions(e.target.checked)}
+                  />
+                </label>
+
+                <div
+                  style={{
+                    background: 'var(--bg-app)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: '6px 8px',
+                    fontFamily: 'var(--mono)',
+                    fontSize: 10,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  Sheet L: {printLayout.sheetIn.toFixed(2)} in ({printLayout.sheetMm.toFixed(1)} mm) · Cube s = L/4: {printLayout.cubeEdgeMm.toFixed(1)} mm
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleExportImage('image/png')}
+                    disabled={isExporting}
+                  >
+                    <ImageIcon size={11} />
+                    PNG
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleExportImage('image/jpeg')}
+                    disabled={isExporting}
+                  >
+                    <ImageIcon size={11} />
+                    JPEG
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={handleExportSvg}>
+                    <FileText size={11} />
+                    SVG
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Hero Viewport */}
+        <main
+          className="main-area"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingViewport(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDraggingViewport(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingViewport(false);
+            if (e.dataTransfer.files.length > 0) {
+              void handleSmartDropFiles(e.dataTransfer.files);
+            }
+          }}
+        >
+          <div className="viewport-stage">
+            {isDraggingViewport && (
+              <div className="viewport-drop-overlay">Drop image onto the origami cube</div>
+            )}
+
+            {/* Top-Right View Options Popover (closed by default) */}
+            {viewportMode !== 'sheet' && (
+              <div
+                className="popover-wrap"
+                style={{ position: 'absolute', top: 12, right: 14, zIndex: 12 }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ background: 'rgba(24, 24, 27, 0.88)', backdropFilter: 'blur(8px)' }}
+                  onClick={() => {
+                    setShowDiagnosticsPopover(false);
+                    setShowViewOptionsPopover((v) => !v);
+                  }}
+                  data-testid="btn-view-options"
+                  aria-expanded={showViewOptionsPopover}
+                >
+                  <SlidersHorizontal size={12} />
+                  <span>View Options</span>
+                  <ChevronDown size={12} />
+                </button>
+
+                {showViewOptionsPopover && (
+                  <div className="popover-panel" data-testid="view-options-popover">
+                    <div className="section-title">Paper Render Style</div>
+                    <div
+                      className="segmented"
+                      style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)' }}
+                    >
+                      <button
+                        type="button"
+                        className={`segmented-btn ${inflationMode === 'real_paper' ? 'active' : ''}`}
+                        style={{ padding: '4px 4px', fontSize: 11 }}
+                        onClick={() => setInflationMode('real_paper')}
+                      >
+                        Real Paper
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-btn ${inflationMode === 'balloon' ? 'active' : ''}`}
+                        style={{ padding: '4px 4px', fontSize: 11 }}
+                        onClick={() => setInflationMode('balloon')}
+                      >
+                        Soft Balloon
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-btn ${inflationMode === 'crisp' ? 'active' : ''}`}
+                        style={{ padding: '4px 4px', fontSize: 11 }}
+                        onClick={() => setInflationMode('crisp')}
+                      >
+                        Crisp Cube
+                      </button>
+                    </div>
+
+                    <div className="section-title" style={{ marginTop: 2 }}>
+                      Overlays
+                    </div>
+                    <label className="field-row" style={{ cursor: 'pointer' }}>
+                      <span className="field-label">Crease Lines</span>
+                      <input
+                        type="checkbox"
+                        checked={showCreases3D}
+                        onChange={(e) => setShowCreases3D(e.target.checked)}
+                      />
+                    </label>
+                    <label className="field-row" style={{ cursor: 'pointer' }}>
+                      <span className="field-label">Highlight Seam Slits</span>
+                      <input
+                        type="checkbox"
+                        checked={showSeamMap}
+                        onChange={(e) => setShowSeamMap(e.target.checked)}
+                      />
+                    </label>
+                    <label className="field-row" style={{ cursor: 'pointer' }}>
+                      <span className="field-label">UV Region Colors</span>
+                      <input
+                        type="checkbox"
+                        checked={showUvOverlay}
+                        onChange={(e) => setShowUvOverlay(e.target.checked)}
+                      />
+                    </label>
+                    <label className="field-row" style={{ cursor: 'pointer' }}>
+                      <span className="field-label">X-Ray Transparency</span>
+                      <input
+                        type="checkbox"
+                        checked={xrayMode}
+                        onChange={(e) => setXrayMode(e.target.checked)}
+                      />
+                    </label>
+                    <label className="field-row" style={{ cursor: 'pointer' }}>
+                      <span className="field-label">Studio Floor Grid</span>
+                      <input
+                        type="checkbox"
+                        checked={showGrid3D}
+                        onChange={(e) => setShowGrid3D(e.target.checked)}
+                      />
+                    </label>
+
+                    <div className="field-row" style={{ marginTop: 2 }}>
+                      <span className="field-label">Explode Layers</span>
+                      <span className="field-val">{Math.round(explodeLayers * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={explodeLayers}
+                      onChange={(e) => setExplodeLayers(Number(e.target.value))}
+                    />
+
+                    {viewportMode === 'compare' && (
+                      <>
+                        <label className="field-row" style={{ cursor: 'pointer' }}>
+                          <span className="field-label">Sync Split Cameras</span>
+                          <input
+                            type="checkbox"
+                            checked={syncCompareCameras}
+                            onChange={(e) => setSyncCompareCameras(e.target.checked)}
+                          />
+                        </label>
+                        <label className="field-row" style={{ cursor: 'pointer' }}>
+                          <span className="field-label">Diff Heatmap</span>
+                          <input
+                            type="checkbox"
+                            checked={showDiffHeatmap}
+                            onChange={(e) => setShowDiffHeatmap(e.target.checked)}
+                          />
+                        </label>
+                      </>
+                    )}
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 2 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => viewerCtrlRef.current?.resetCamera()}
+                      >
+                        <RotateCcw size={11} />
+                        Reset View
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
+                        onClick={() => {
+                          setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'));
+                          setShowViewOptionsPopover(false);
+                        }}
+                      >
+                        Side-by-Side
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {viewportMode === 'sheet' && (
+              <div
+                style={{
+                  position: 'relative',
+                  zIndex: 3,
+                  width: '100%',
+                  height: '100%',
+                  background: 'var(--bg-app)',
+                }}
+              >
+                <SheetInspector2D
+                  sheet={bakeResult?.sheet ?? null}
+                  creaseStyle={creaseStyle}
+                  creaseOpacity={creaseOpacity}
+                  showUvOverlay={showUvOverlay}
+                  showSeamMap={showSeamMap}
+                  slotAssignments={slotAssignments}
+                  sheetLabel={`${printLayout.sheetIn.toFixed(2)} in × ${printLayout.sheetIn.toFixed(2)} in (${printLayout.sheetMm.toFixed(1)} mm) · Cube ${printLayout.cubeEdgeMm.toFixed(1)} mm`}
+                />
+              </div>
+            )}
+
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                visibility: viewportMode === 'sheet' ? 'hidden' : 'visible',
+                pointerEvents: viewportMode === 'sheet' ? 'none' : 'auto',
+              }}
+            >
+              {/* Calm Top-Left Hint or Side-by-Side Header Chips */}
+              <div className="viewport-overlay-labels" style={{ right: 140 }}>
+                {viewportMode === 'compare' ? (
+                  <>
+                    <span className="viewport-chip" style={{ pointerEvents: 'auto' }}>
+                      Source Cube ·{' '}
+                      <strong>
+                        {hoveredTargetFace
+                          ? hoveredTargetFace.toUpperCase()
+                          : selectedTargetFace
+                            ? selectedTargetFace.toUpperCase()
+                            : 'Click face'}
+                      </strong>
+                    </span>
+                    <span className="viewport-chip" style={{ pointerEvents: 'auto' }}>
+                      Folded Paper ·{' '}
+                      <strong>
+                        {hoveredPhysicalSlot
+                          ? hoveredPhysicalSlot.toUpperCase()
+                          : highlightedPhysicalSlot
+                            ? highlightedPhysicalSlot.toUpperCase()
+                            : 'Click spot'}
+                      </strong>
+                    </span>
+                  </>
+                ) : (
+                  <span
+                    className="viewport-chip"
+                    data-testid="fold-caption"
+                    style={{
+                      background: 'rgba(17, 17, 18, 0.72)',
+                      borderColor: 'transparent',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    {foldT < 4.95 || isPlaying
+                      ? plainFoldCaptions[currentStageIndex]
+                      : 'Drag to orbit · Drop any image here'}
+                  </span>
+                )}
+              </div>
+
+              {viewportMode === 'compare' && activeSource?.mode === 'cube' && (
+                <div
+                  data-testid="compare-mapper-hud"
+                  style={{
+                    position: 'absolute',
+                    bottom: 106,
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 6,
+                    pointerEvents: 'auto',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    padding: '6px 10px',
+                    borderRadius: 10,
+                    background: 'rgba(24, 24, 27, 0.92)',
+                    border: '1px solid var(--border-strong)',
+                    backdropFilter: 'blur(8px)',
+                    fontSize: 11,
+                    maxWidth: '94%',
+                  }}
+                >
+                  <div style={{ display: 'flex', gap: 3 }}>
+                    {(
+                      [
+                        ['top', 'TOP'],
+                        ['front', 'FRT'],
+                        ['left', 'LFT'],
+                        ['right', 'RGT'],
+                        ['back', 'BCK'],
+                        ['bottom', 'BTM'],
+                      ] as const
+                    ).map(([f, short]) => (
+                      <button
+                        key={f}
+                        type="button"
+                        className={`btn btn-sm ${selectedTargetFace === f ? 'active-pill' : ''}`}
+                        style={{ fontSize: 10, padding: '3px 7px', minWidth: 32 }}
+                        onClick={() => handleSelectTargetFace(f)}
+                      >
+                        {short}
+                      </button>
+                    ))}
+                  </div>
+                  <span style={{ color: 'var(--text-muted)' }}>→</span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--mono)',
+                      fontWeight: 600,
+                      color:
+                        activeSlotForSelectedTarget?.seamType === 'seamless'
+                          ? '#34d399'
+                          : activeSlotForSelectedTarget?.seamType === 'pocket'
+                            ? '#fda4af'
+                            : '#cbd5e1',
+                    }}
+                  >
+                    {activeSlotForSelectedTarget
+                      ? `${activeSlotForSelectedTarget.physicalSlot.toUpperCase()} (${activeSlotForSelectedTarget.rotationLabel})`
+                      : 'Click spot on origami'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                    onClick={handleCycleCubeInSlot90}
+                  >
+                    <RotateCw size={11} />
+                    Spin Cube 90°
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                    onClick={handleRotateSelectedArt90}
+                  >
+                    <RotateCw size={11} />
+                    Rotate Art 90°
+                  </button>
+                </div>
+              )}
+
+              <WaterbombViewport
+                sheet={bakeResult?.sheet ?? null}
+                referenceFaces={showDiffHeatmap ? alignedFacesForCompare : referenceFacesForCompare}
+                diffHeatmapFaces={diffHeatmapFaces}
+                options={{
+                  t: foldT,
+                  inflationMode,
+                  explodeLayers,
+                  showUvOverlay,
+                  showCreases: showCreases3D,
+                  showSeamMap,
+                  xrayMode,
+                  showDiffHeatmap,
+                  viewportMode,
+                  syncCameras: syncCompareCameras,
+                  selectedTargetFace,
+                  selectedPhysicalSlot: highlightedPhysicalSlot,
+                  showGrid: showGrid3D,
+                  showSelectionHighlights: viewportMode === 'compare',
+                }}
+                interactions={{
+                  onSelectTargetFace: handleSelectTargetFace,
+                  onSelectPhysicalSlot: handleSelectPhysicalSlot,
+                  onHoverTargetFace: setHoveredTargetFace,
+                  onHoverPhysicalSlot: setHoveredPhysicalSlot,
+                }}
+                onControllerReady={(ctrl) => {
+                  viewerCtrlRef.current = ctrl;
+                }}
+              />
+
+              {/* Compact Neutral Floating Fold Dock */}
+              <div className="floating-fold-dock" data-testid="floating-fold-dock">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ minWidth: 32, padding: '4px 8px' }}
+                    title={isPlaying ? 'Pause folding animation' : 'Animate fold from flat sheet to inflated cube'}
+                    onClick={() => {
+                      if (foldT >= 4.99 && !isPlaying) setFoldT(0);
+                      setIsPlaying((p) => !p);
+                    }}
+                    data-testid="btn-play-fold"
+                  >
+                    {isPlaying ? <Pause size={12} /> : <Play size={12} />}
+                  </button>
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                    Flat
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={5}
+                    step={0.01}
+                    value={foldT}
+                    aria-label="Fold Progress"
+                    onChange={(e) => {
+                      setIsPlaying(false);
+                      setFoldT(Number(e.target.value));
+                    }}
+                    data-testid="fold-slider"
+                  />
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                    Inflated
+                  </span>
+                </div>
+                <div className="fold-ticks">
+                  {FOLD_STAGES.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      className={`fold-tick-btn ${Math.abs(foldT - st.t) < 0.25 ? 'active' : ''}`}
+                      onClick={() => {
+                        setIsPlaying(false);
+                        setFoldT(st.t);
+                      }}
+                      data-testid={`stage-${st.id}`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+};
