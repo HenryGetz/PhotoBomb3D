@@ -8,6 +8,11 @@ export interface MiniCubeNetProps {
   readonly selectedFace: CubeFaceId | null;
   readonly blowholeFace: CubeFaceId;
   readonly frontFace?: CubeFaceId;
+  readonly hoveredFace?: CubeFaceId | null;
+  readonly onHoverFace?: (face: CubeFaceId | null) => void;
+  readonly eligibleFaces?: ReadonlySet<CubeFaceId> | null;
+  readonly previewFrontFace?: CubeFaceId | null;
+  readonly previewBlowholeFace?: CubeFaceId | null;
   readonly onSelectFace: (face: CubeFaceId) => void;
 }
 
@@ -75,8 +80,16 @@ export const MiniCubeNet: React.FC<MiniCubeNetProps> = ({
   selectedFace,
   blowholeFace,
   frontFace = 'front',
+  hoveredFace = null,
+  onHoverFace,
+  eligibleFaces = null,
+  previewFrontFace,
+  previewBlowholeFace,
   onSelectFace,
 }) => {
+  const effectiveFront = previewFrontFace !== undefined ? previewFrontFace : frontFace;
+  const effectiveBlowhole = previewBlowholeFace !== undefined ? previewBlowholeFace : blowholeFace;
+
   return (
     <div
       className="mini-net-grid"
@@ -86,26 +99,43 @@ export const MiniCubeNet: React.FC<MiniCubeNetProps> = ({
     >
       {NET_CELLS.map((cell) => {
         const assignment = slotAssignments?.find((s) => s.targetFace === cell.face);
+        const isEligible = !eligibleFaces || eligibleFaces.has(cell.face);
+        const isDisabled = !isEligible;
         const isSelected = selectedFace === cell.face;
-        const isFront = cell.face === frontFace;
-        const isBlowhole = cell.face === blowholeFace || assignment?.seamType === 'blowhole';
-        const isPocketSeam = assignment?.seamType === 'pocket';
+        const isFront = effectiveFront === cell.face;
+        const isBlowhole = assignment
+          ? assignment.seamType === 'blowhole'
+          : effectiveBlowhole === cell.face;
+        const isPocketSeam = !isBlowhole && assignment?.seamType === 'pocket';
+        const isClean = !isBlowhole && assignment?.seamType === 'seamless';
+        const isHovered = isEligible && hoveredFace === cell.face;
+        const isGuidedCandidate = Boolean(eligibleFaces && isEligible);
 
         const classes = [
           'mini-net-cell',
           isSelected ? 'is-selected' : '',
           isFront ? 'is-front' : '',
+          isClean ? 'is-clean' : '',
           isPocketSeam ? 'has-seam' : '',
           isBlowhole ? 'has-blowhole' : '',
+          isHovered ? 'is-hovered' : '',
+          isGuidedCandidate ? 'is-guided-candidate' : '',
+          isDisabled ? 'is-disabled' : '',
         ]
           .filter(Boolean)
           .join(' ');
 
-        const seamNote = isBlowhole
-          ? 'Blowhole face'
-          : isPocketSeam
-            ? 'Pocket seam crosses this face'
-            : 'Seamless wall';
+        const seamNote = isDisabled
+          ? 'Unavailable (blowhole or opposite face)'
+          : isBlowhole
+            ? 'Blowhole face'
+            : isPocketSeam
+              ? 'Pocket seam crosses this face'
+              : isClean
+                ? 'Clean seam-free wall'
+                : isGuidedCandidate
+                  ? 'Click to set as main front face (stays seam-free)'
+                  : 'Click to preview blowhole placement';
 
         return (
           <button
@@ -113,13 +143,31 @@ export const MiniCubeNet: React.FC<MiniCubeNetProps> = ({
             type="button"
             className={classes}
             style={{ gridColumn: cell.col, gridRow: cell.row }}
-            onClick={() => onSelectFace(cell.face)}
+            disabled={isDisabled}
+            onClick={() => {
+              if (!isDisabled) onSelectFace(cell.face);
+            }}
+            onMouseEnter={() => {
+              if (!isDisabled) onHoverFace?.(cell.face);
+            }}
+            onMouseLeave={() => onHoverFace?.(null)}
+            onFocus={() => {
+              if (!isDisabled) onHoverFace?.(cell.face);
+            }}
+            onBlur={() => onHoverFace?.(null)}
             data-testid={`mini-net-face-${cell.face}`}
             aria-label={`Cube face ${cell.face}`}
             aria-pressed={isSelected}
             title={`${cell.label} face — ${seamNote}${isFront ? ' (Front)' : ''}`}
           >
             <MiniFaceCanvas buffer={faces[cell.face]} />
+            {isClean && (
+              <span
+                className="mini-net-clean-dot"
+                title="Clean seam-free face"
+                aria-hidden="true"
+              />
+            )}
             {isPocketSeam && (
               <svg
                 className="mini-net-seam-cue"

@@ -282,10 +282,11 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mini-net-face-top')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('mini-net-face-top')).toHaveClass(/is-selected/);
 
-    // Rotate 90° on selected face ('top')
-    await page.locator('.face-action-bar').getByRole('button', { name: 'Rotate 90°' }).click();
-    bakeSeq = await waitNextBake(page, bakeSeq);
-    await expect(page.getByTestId('guided-sidebar')).toContainText('top · 90°');
+    // Verify default MiniCubeNet role counts (3 clean, 2 pocket-seam, 1 blowhole) and zero standalone Flip
+    expect(await page.locator('.mini-net-cell.is-clean').count()).toBe(3);
+    expect(await page.locator('.mini-net-cell.has-seam').count()).toBe(2);
+    expect(await page.locator('.mini-net-cell.has-blowhole').count()).toBe(1);
+    await expect(page.getByTestId('guided-sidebar').getByRole('button', { name: 'Flip', exact: true })).toHaveCount(0);
 
     // Set Front puts 'top' onto the primary front-viewing seamless surface
     await page.locator('.face-action-bar').getByRole('button', { name: 'Set Front' }).click();
@@ -551,22 +552,29 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // 1. Capture full Dayton Real Paper fold keyframes at normalized 0.0, 0.18, 0.32, 0.50, 0.72, 0.88, 1.0
-    const keyframes: ReadonlyArray<readonly [string, number]> = [
-      ['p000', 0.0],
-      ['p018', 0.9],
-      ['p032', 1.6],
-      ['p050', 2.5],
-      ['p072', 3.6],
-      ['p088', 4.4],
-      ['p100', 5.0],
+    // 1. Capture Dayton Real Paper fold keyframes + dense late-stage Step 5 & 5->6 frames
+    const keyframes: ReadonlyArray<readonly [string, number, string]> = [
+      ['p000', 0.0, 'output/e2e-fold-p000.png'],
+      ['p018', 0.9, 'output/e2e-fold-p018.png'],
+      ['p032', 1.6, 'output/e2e-fold-p032.png'],
+      ['p050', 2.5, 'output/e2e-fold-p050.png'],
+      ['p065', 3.25, 'output/e2e-late-p065.png'],
+      ['p070', 3.5, 'output/e2e-late-p070.png'],
+      ['p072', 3.6, 'output/e2e-fold-p072.png'],
+      ['p075', 3.75, 'output/e2e-late-p075.png'],
+      ['p080', 4.0, 'output/e2e-late-p080.png'],
+      ['p084', 4.2, 'output/e2e-late-p084.png'],
+      ['p088', 4.4, 'output/e2e-fold-p088.png'],
+      ['p092', 4.6, 'output/e2e-late-p092.png'],
+      ['p096', 4.8, 'output/e2e-late-p096.png'],
+      ['p100', 5.0, 'output/e2e-fold-p100.png'],
     ];
-    for (const [tag, tVal] of keyframes) {
+    for (const [, tVal, outPath] of keyframes) {
       await page.evaluate((t) => {
         (window as unknown as WindowWithHooks).__waterbombTestHooks!.setFoldT(t);
       }, tVal);
-      await page.waitForTimeout(150);
-      await page.screenshot({ path: `output/e2e-fold-${tag}.png` });
+      await page.waitForTimeout(130);
+      await page.screenshot({ path: outPath });
     }
 
     // Check underside / blowhole cut-paper view
@@ -595,10 +603,11 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // 2. Side-by-Side Map: click UV face on Left Cube canvas -> click Paper Spot on Right Origami canvas -> rotate
+    // 2. Side-by-Side Map (via View Options): click UV face on Left Cube canvas -> click Paper Spot on Right Origami canvas -> rotate
     await page.getByLabel('Keep front face seam-free').uncheck();
     bakeSeq = await waitNextBake(page, bakeSeq);
-    await page.getByRole('button', { name: 'Pick Faces' }).click();
+    await page.getByTestId('btn-view-options').click();
+    await page.getByRole('button', { name: 'Side-by-Side', exact: true }).click();
     await page.waitForTimeout(240);
     await expect(page.getByTestId('compare-mapper-hud')).toBeVisible();
 
@@ -662,6 +671,66 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     const postSwitchStats = await computeWebGLFaceStats(page, 64, 0);
     expect(postSwitchStats.top!.nonBlackPct).toBeGreaterThan(99.5);
 
+    expect(errors).toEqual([]);
+  });
+
+  test('verifies Whole-Cube rigid Rotate 90°, Guided 2-Click Picker, and 2D sheet sync', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await page.goto('/');
+    let bakeSeq = await waitForInitialBake(page);
+
+    // Whole-cube rigid Rotate 90° cycles all 6 faces together in SO(3) while preserving seam-free alignment & SSIM
+    await page.getByTestId('mini-net-face-front').click();
+    const rotCycleExpected: ReadonlyArray<{ blowhole: string; roll: number }> = [
+      { blowhole: 'right', roll: 270 },
+      { blowhole: 'top', roll: 90 },
+      { blowhole: 'left', roll: 270 },
+      { blowhole: 'bottom', roll: 270 },
+    ];
+    for (const exp of rotCycleExpected) {
+      await page.locator('.face-action-bar').getByRole('button', { name: 'Rotate 90°' }).click();
+      bakeSeq = await waitNextBake(page, bakeSeq);
+      const st = await page.evaluate(() =>
+        (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+      );
+      expect(st.blowholeFace).toBe(exp.blowhole);
+      expect(st.poleRollDeg).toBe(exp.roll);
+      expect(st.keepFrontSeamFree).toBe(true);
+    }
+
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
+    const postCycleSsimText = await page.getByTestId('ssim-badge').innerText();
+    await page.getByTestId('btn-diagnostics-menu').click();
+    expect(Number(postCycleSsimText.match(/SSIM\s+([\d.]+)%/)![1])).toBeGreaterThan(96);
+
+    // Guided 2-Click Picker (Pick Blowhole -> Pick Seam-Free Front) updates 3D cube & Print Sheet together
+    await page.getByTestId('btn-pick-faces').click();
+    await expect(page.getByTestId('guided-map-hud')).toContainText('Step 1 of 2');
+    await page.getByTestId('mini-net-face-bottom').click();
+    await expect(page.getByTestId('guided-map-hud')).toContainText('Step 2 of 2');
+    await expect(page.getByTestId('mini-net-face-bottom')).toBeDisabled();
+    await expect(page.getByTestId('mini-net-face-top')).toBeDisabled();
+    await expect(page.getByTestId('mini-net-face-left')).toBeEnabled();
+    await page.getByTestId('mini-net-face-left').hover();
+    await page.waitForTimeout(80);
+    expect(await page.locator('.mini-net-cell.is-clean').count()).toBe(3);
+    expect(await page.locator('.mini-net-cell.has-seam').count()).toBe(2);
+    await page.getByTestId('mini-net-face-left').click();
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('guided-map-hud')).toHaveCount(0);
+    await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/is-front/);
+
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await expect(page.getByText('Physical Paper Placement')).toBeVisible();
+    await expect(page.getByText(/Side Wall R .*LEFT/i)).toBeVisible();
     expect(errors).toEqual([]);
   });
 });

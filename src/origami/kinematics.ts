@@ -220,7 +220,8 @@ function getFoldStackRank(baseName: string, t: number): number {
     return r1 * (1 - w2) + r2 * w2;
   }
 
-  const r3 = isOuterWingStage3 ? 7 - r2 : r2;
+  const r3 =
+    baseName === 'Side_Flap' ? 7.6 : isOuterWingStage3 ? 7 - r2 : r2;
   const s3 = clamp01(t - 2);
   if (t <= 3) {
     const w3 = smoothstep01(clamp01((s3 - 0.72) / 0.28));
@@ -240,6 +241,7 @@ function getFoldStackRank(baseName: string, t: number): number {
   else if (baseName === 'Tucked_Tip_LT2') r4 = 5;
   else if (baseName === 'Tucked_Tip_LT1') r4 = 6;
   else if (baseName === 'Tucked_Corner') r4 = 7;
+  else if (baseName === 'Side_Flap') r4 = 12.2;
   else if (isOuterWingStage3) r4 = r3 + 4;
 
   if (isTuck4a) {
@@ -292,6 +294,14 @@ function distToSegment3D(p: Vec3, a: Vec3, b: Vec3): number {
   return Math.hypot(p.x - (a.x + u * dx), p.y - (a.y + u * dy), p.z - (a.z + u * dz));
 }
 
+function computeStage4MouthLift(t: number): number {
+  if (t <= 3 || t >= 4) return 0;
+  const s4 = clamp01(t - 3);
+  const mouthRise = smoothstep01(clamp01((s4 - 0.08) / 0.44));
+  const mouthClose = smoothstep01(clamp01((s4 - 0.68) / 0.32));
+  return 0.145 * mouthRise * (1 - mouthClose);
+}
+
 /**
  * Spatial crease envelope in Octant 0 (0 at shared fold creases, 1 inside flat plies).
  * Uses 3D distance to creases in the z = 0 fold plane so lifted moving wings never pick up
@@ -300,11 +310,14 @@ function distToSegment3D(p: Vec3, a: Vec3, b: Vec3): number {
 function computeCreaseEnvelopeOct0(
   pos: Vec3,
   posPre4b: Vec3,
+  posPreMouthLift: Vec3,
   t: number,
   isRealPaper: boolean,
+  isOuterWingStage3 = false,
+  isMainSideFlap = false,
 ): number {
   if (t <= 0.01) return 0;
-  const margin = isRealPaper ? 0.036 : 0.008;
+  const margin = isRealPaper ? 0.052 : 0.008;
   let d = Infinity;
   if (t <= 1.05) {
     d = Math.min(d, distToSegment3D(pos, vec3(0, 0.25, 0), vec3(-0.5, -0.25, 0)));
@@ -316,9 +329,12 @@ function computeCreaseEnvelopeOct0(
   }
   if (t > 2 && t <= 4) {
     d = Math.min(d, distToSegment3D(pos, vec3(-0.125, -0.125, 0), vec3(-0.125, 0.125, 0)));
-    d = Math.min(d, distToSegment3D(pos, vec3(-0.125, 0.125, 0), vec3(0, 0, 0)));
+    d = Math.min(
+      d,
+      distToSegment3D(posPreMouthLift, vec3(-0.125, 0.125, 0), vec3(0, 0, 0)),
+    );
   }
-  if (t > 3 && t <= 4) {
+  if (t > 3 && t <= 4 && !isOuterWingStage3) {
     if (t <= 3.6) {
       d = Math.min(d, distToSegment3D(pos, vec3(-0.125, 0.125, 0), vec3(0, 0.125, 0)));
     }
@@ -327,7 +343,15 @@ function computeCreaseEnvelopeOct0(
     }
   }
   if (!Number.isFinite(d)) return 1;
-  return clamp01(d / margin);
+  if (!isRealPaper || t <= 2.15) return clamp01(d / margin);
+  const w3 = smoothstep01(clamp01((t - 2.15) / 0.5));
+  if (isMainSideFlap) {
+    const uFlap = clamp01(d / (margin * (1 - 0.31 * w3)));
+    const pFlap = Math.pow(uFlap, 0.72);
+    return clamp01(d / margin) * (1 - w3) + pFlap * w3;
+  }
+  const deadband = 0.013 * w3;
+  return clamp01((d - deadband) / Math.max(1e-6, margin - deadband));
 }
 
 /**
@@ -342,6 +366,7 @@ function computeConcentricMidOffsetOct0(
   foldStep: number,
   sep: number,
   sepScale: number,
+  visualPocketTuck = false,
 ): Vec3 {
   const { isT, isFlapStage2, isOuterWingStage3, isTuck4a, isTuck4b } = getFacetFoldFlags(baseName);
   const step = foldStep * sep;
@@ -363,7 +388,8 @@ function computeConcentricMidOffsetOct0(
     return vec3(nRot.x * signedDist, nRot.y * signedDist, nRot.z * signedDist);
   }
 
-  const r3 = isOuterWingStage3 ? 7 - r2 : r2;
+  const r3 =
+    baseName === 'Side_Flap' ? 7.6 : isOuterWingStage3 ? 7 - r2 : r2;
   if (t <= 3) {
     if (!isOuterWingStage3) {
       return vec3(0, 0, -(0.5 * tLocal + r2 * step));
@@ -385,9 +411,9 @@ function computeConcentricMidOffsetOct0(
 
   if (isOuterWingStage3) {
     const wl = smoothstep01(clamp01((s4 - 0.35) / 0.35));
-    const rOuter = r3 * (1 - wl) + (r3 + 4) * wl;
-    const mouthPhase = clamp01((s4 - 0.3) / 0.7);
-    const mouthLiftAngle = (t < 4 ? 0.62 * Math.sin(mouthPhase * Math.PI) : 0) * Math.PI;
+    const rOuterTarget = baseName === 'Side_Flap' ? 12.2 : r3 + 4;
+    const rOuter = r3 * (1 - wl) + rOuterTarget * wl;
+    const mouthLiftAngle = computeStage4MouthLift(t) * Math.PI;
     const dist = 0.5 * tLocal + rOuter * step;
     return vec3(-Math.sin(mouthLiftAngle) * dist, 0, -Math.cos(mouthLiftAngle) * dist);
   }
@@ -417,9 +443,10 @@ function computeConcentricMidOffsetOct0(
 
   // All 4 Tucked_* plies share exact pair sum r35 + r4 = 9: T(5->4), LT2(4->5), LT1(3->6), Corner(2->7)
   const r4 = 9 - r35;
+  const sTuck = visualPocketTuck ? smoothstep01(s4b) : s4b;
   const diagAxis = normalize3(vec3(0.125, -0.125, 0));
-  const nRot = rotatePointAroundAxis(vec3(0, 0, -1), vec3(0, 0, 0), diagAxis, -s4b * Math.PI);
-  const signedDist = 0.5 * tLocal * Math.cos(Math.PI * s4b) + (r35 * (1 - s4b) - r4 * s4b) * step;
+  const nRot = rotatePointAroundAxis(vec3(0, 0, -1), vec3(0, 0, 0), diagAxis, -sTuck * Math.PI);
+  const signedDist = 0.5 * tLocal * Math.cos(Math.PI * sTuck) + (r35 * (1 - sTuck) - r4 * sTuck) * step;
   return vec3(nRot.x * signedDist, nRot.y * signedDist, nRot.z * signedDist);
 }
 
@@ -428,16 +455,18 @@ function evalOctant0Unexploded(
   facet: WaterbombFacet,
   t: number,
   inflationMode: InflationMode,
+  visualPocketTuck = false,
 ): {
   pos: Vec3;
   posPreS4b: Vec3;
+  posPreMouthLift: Vec3;
   layerRank: number;
   normalOutHint: Vec3;
   smoothNormal: Vec3;
 } {
   const role = facet.role;
   const baseName = facet.name.slice(3); // Strip "O0_" / "O1_" etc.
-  const { isT, isFlapStage2, isOuterWingStage3 } = getFacetFoldFlags(baseName);
+  const { isT, isFlapStage2, isOuterWingStage3, isTuck4b } = getFacetFoldFlags(baseName);
 
   // Stage 0 -> 1: Flat sheet -> Waterbomb Base
   if (t <= 1) {
@@ -447,6 +476,7 @@ function evalOctant0Unexploded(
     return {
       pos,
       posPreS4b: pos,
+      posPreMouthLift: pos,
       layerRank,
       normalOutHint: vec3(0, 0, -1),
       smoothNormal: vec3(0, 0, -1),
@@ -469,6 +499,7 @@ function evalOctant0Unexploded(
     return {
       pos: p,
       posPreS4b: p,
+      posPreMouthLift: p,
       layerRank: getFoldStackRank(baseName, t),
       normalOutHint: vec3(0, 0, -1),
       smoothNormal: vec3(0, 0, -1),
@@ -476,13 +507,17 @@ function evalOctant0Unexploded(
   }
 
   // Stage 2 -> 3: Pocket stage (rotate outer diamond wing x <= -1/8 inward across x = -1/8)
-  // During s4b (t in 3.5..4), slightly open the pocket flap around x = -1/8 so the tucked tip slides cleanly inside.
+  // During s4 (t in 3..4), gently part the pocket flap outward ~26 deg so the tucked tip slides cleanly inside.
   const s3 = clamp01(t - 2);
   const s4 = clamp01(t - 3);
   const s4a = clamp01(s4 * 2);
   const s4b = clamp01((s4 - 0.5) * 2);
-  const mouthPhase = clamp01((s4 - 0.3) / 0.7);
-  const s3MouthLift = t > 3 && t < 4 ? 0.62 * Math.sin(mouthPhase * Math.PI) : 0;
+  const s3MouthLift = computeStage4MouthLift(t);
+
+  const posPreMouthLift =
+    isOuterWingStage3 && s3 > 0
+      ? rotatePointAroundAxis(p, vec3(-0.125, 0, 0), vec3(0, -1, 0), s3 * Math.PI)
+      : p;
 
   if (isOuterWingStage3 && s3 > 0) {
     p = rotatePointAroundAxis(
@@ -497,6 +532,7 @@ function evalOctant0Unexploded(
     return {
       pos: p,
       posPreS4b: p,
+      posPreMouthLift,
       layerRank: getFoldStackRank(baseName, t),
       normalOutHint: vec3(0, 0, -1),
       smoothNormal: vec3(0, 0, -1),
@@ -508,21 +544,30 @@ function evalOctant0Unexploded(
     p = rotatePointAroundAxis(p, vec3(-0.125, 0.125, 0), vec3(1, 0, 0), -s4a * Math.PI);
   }
   const posPreS4b = p;
-  if (
-    baseName === 'Tucked_Tip_LT1' ||
-    baseName === 'Tucked_Tip_LT2' ||
-    baseName === 'Tucked_Tip_T' ||
-    baseName === 'Tucked_Corner'
-  ) {
+  if (isTuck4b) {
     const diagOrigin = vec3(-0.125, 0.125, 0);
     const diagAxis = normalize3(vec3(0.125, -0.125, 0));
-    p = rotatePointAroundAxis(p, diagOrigin, diagAxis, -s4b * Math.PI);
+    if (visualPocketTuck && t > 3.5 && t < 4) {
+      const p40 = rotatePointAroundAxis(posPreS4b, diagOrigin, diagAxis, -Math.PI);
+      const sTuck = smoothstep01(s4b);
+      const wXY = 0.5 * (1 - Math.cos(sTuck * Math.PI));
+      const xTuck = posPreS4b.x * (1 - wXY) + p40.x * wXY;
+      const yTuck = posPreS4b.y * (1 - wXY) + p40.y * wXY;
+      const d0 = Math.max(0, (posPreS4b.x + posPreS4b.y) / Math.SQRT2);
+      const uNorm = clamp01(d0 / (0.125 / Math.SQRT2));
+      const hingeTaper = clamp01((xTuck + 0.125) / 0.055);
+      const zTuck = -0.014 * Math.sin(sTuck * Math.PI) * uNorm * hingeTaper;
+      p = vec3(xTuck, yTuck, zTuck);
+    } else {
+      p = rotatePointAroundAxis(p, diagOrigin, diagAxis, -s4b * Math.PI);
+    }
   }
 
   if (t <= 4) {
     return {
       pos: p,
       posPreS4b,
+      posPreMouthLift: isOuterWingStage3 ? posPreMouthLift : p,
       layerRank: getFoldStackRank(baseName, t),
       normalOutHint: vec3(0, 0, -1),
       smoothNormal: vec3(0, 0, -1),
@@ -697,6 +742,7 @@ function evalOctant0Unexploded(
   return {
     pos: p,
     posPreS4b,
+    posPreMouthLift: p,
     layerRank: facet.zOrderT5,
     normalOutHint,
     smoothNormal,
@@ -788,13 +834,9 @@ export function evaluateFoldMesh(
   const sub =
     clampedT <= 0.005
       ? 1
-      : clampedT > 4
-        ? isRealPaper
-          ? 8
-          : inflationMode === 'balloon'
-            ? 6
-            : 1
-        : isRealPaper
+      : isRealPaper
+        ? 8
+        : clampedT > 4 && inflationMode === 'balloon'
           ? 6
           : 1;
   const subTrisPerFacet = sub * sub;
@@ -811,15 +853,27 @@ export function evaluateFoldMesh(
   const seamSlitCoords: number[] = [];
   const frontPolarity = new Int8Array(facets.length);
 
-  // Layer offset magnitude: strictly exceeds PAPER_THICKNESS (0.0026) during Real Paper folds
-  const foldStep = (isRealPaper ? 0.0029 : 0.00035) + explodeLayers * 0.016;
+  // Layer offset magnitude: strictly exceeds PAPER_THICKNESS (0.0026) while keeping corner distortion < 0.5%
+  const foldStep = (isRealPaper ? 0.003 : 0.00035) + explodeLayers * 0.016;
   const hiddenGap =
-    (isRealPaper ? 0.0029 : inflationMode === 'balloon' ? 0.0012 : 0.00035) +
+    (isRealPaper ? 0.003 : inflationMode === 'balloon' ? 0.0012 : 0.00035) +
     explodeLayers * 0.016;
 
   const s1Sep = smoothstep01(clamp01((clampedT - 0.78) / 0.22));
   const s5 = clamp01(clampedT - 4);
   const s5Cube = smoothstep01(clamp01(s5 / 0.22));
+  const sOpen5 = smoothstep01(clamp01(s5 / 0.82));
+  const beta5 = sOpen5 * (Math.PI / 2);
+  const sinB5 = Math.sin(beta5);
+  const cosB5 = Math.cos(beta5);
+  const cavityCap = Math.max(0, 0.62 * CUBE_HALF_SIZE * sinB5);
+  const maxStackDepth = 12 * hiddenGap + thickness;
+  const cavityScale =
+    explodeLayers > 0.01 ? 1 : clamp01(cavityCap / Math.max(1e-5, maxStackDepth));
+  const wallInset = 1 - 0.12 * smoothstep01(clamp01(s5 / 0.08));
+  const isReal = inflationMode === 'real_paper';
+  const hasPull = inflationMode === 'balloon' || isReal;
+  const cornerPull5 = hasPull ? 1 - (isReal ? 0.025 : 0.045) * smoothstep01(s5) : 1;
 
   let vCursor = 0;
   let uvCursor = 0;
@@ -828,17 +882,19 @@ export function evaluateFoldMesh(
   for (let fIdx = 0; fIdx < facets.length; fIdx++) {
     const facet = facets[fIdx]!;
     const baseName = facet.name.slice(3);
+    const { isOuterWingStage3, isTuck4b } = getFacetFoldFlags(baseName);
     const uvA = facet.uvs[0];
     const uvB = facet.uvs[1];
     const uvC = facet.uvs[2];
 
     const evalLocal = (uv: Vec2) => {
       const uv0 = mirrorUvToOctant0(uv, facet.octant);
-      const res = evalOctant0Unexploded(uv0, facet, clampedT, inflationMode);
+      const res = evalOctant0Unexploded(uv0, facet, clampedT, inflationMode, true);
       return {
         uv0,
         pos0: res.pos,
         posPreS4b: res.posPreS4b,
+        posPreMouthLift: res.posPreMouthLift,
         pos: mirror3DForOctant(res.pos, facet.octant),
         normalOutHint: mirror3DForOctant(res.normalOutHint, facet.octant),
         smoothNormal: mirror3DForOctant(res.smoothNormal, facet.octant),
@@ -869,7 +925,7 @@ export function evaluateFoldMesh(
     const rank4 = getFoldStackRank(baseName, Math.min(clampedT, 4));
     const depth5 = getHiddenPocketDepthT5(baseName);
     const emitThickRim =
-      thickness > 0 && (facet.visibleAtT5 || clampedT <= 4.3 || explodeLayers > 0.01);
+      thickness > 0 && (facet.visibleAtT5 || clampedT <= 4.02 || explodeLayers > 0.01);
 
     const slitAB = isPhysicalOpenSlitEdge(facet, uvA, uvB);
     const slitBC = isPhysicalOpenSlitEdge(facet, uvB, uvC);
@@ -878,11 +934,12 @@ export function evaluateFoldMesh(
     const thickBC = emitThickRim && (slitBC || isSheetPerimeterEdge(uvB, uvC));
     const thickCA = emitThickRim && (slitCA || isSheetPerimeterEdge(uvC, uvA));
 
-    // Helper computing per-vertex front position & local paper thickness with crease continuity
+    // Helper computing per-vertex front position, optional constrained hidden back position, & local paper thickness
     const evalLayeredVertex = (
       uv: Vec2,
     ): {
       frontPos: Vec3;
+      hiddenBackPos: Vec3 | null;
       localThickness: number;
       smoothNorm: Vec3;
       ao: number;
@@ -893,6 +950,7 @@ export function evaluateFoldMesh(
       if (clampedT <= 0.005) {
         return {
           frontPos: pt.pos,
+          hiddenBackPos: null,
           localThickness: thickness,
           smoothNorm: flatN,
           ao,
@@ -903,13 +961,17 @@ export function evaluateFoldMesh(
         const rawEnv = computeCreaseEnvelopeOct0(
           pt.pos0,
           pt.posPreS4b,
+          pt.posPreMouthLift,
           clampedT,
           isRealPaper,
+          isOuterWingStage3,
+          baseName === 'Side_Flap',
         );
         const env = rawEnv + explodeLayers * (1 - rawEnv);
         const sepScale = clampedT <= 1 ? s1Sep : 1;
         const sep = sepScale * env;
-        const tLocal = thickness * ((1 - sepScale) + sepScale * env);
+        const foldThick = explodeLayers > 0.01 ? thickness : thickness * 0.58;
+        const tLocal = foldThick * ((1 - sepScale) + sepScale * env);
         const midOff0 = computeConcentricMidOffsetOct0(
           baseName,
           clampedT,
@@ -917,19 +979,80 @@ export function evaluateFoldMesh(
           foldStep,
           sep,
           sepScale,
+          true,
         );
-        const midWorld = mirror3DForOctant(
-          vec3(pt.pos0.x + midOff0.x, pt.pos0.y + midOff0.y, pt.pos0.z + midOff0.z),
-          facet.octant,
+        const mid0 = vec3(
+          pt.pos0.x + midOff0.x,
+          pt.pos0.y + midOff0.y,
+          pt.pos0.z + midOff0.z,
         );
+        const midWorld = mirror3DForOctant(mid0, facet.octant);
         const frontFromMid = 0.5 * tLocal * sepScale;
-        const frontPos = vec3(
+        let frontPos = vec3(
           midWorld.x + flatN.x * frontFromMid,
           midWorld.y + flatN.y * frontFromMid,
           midWorld.z + flatN.z * frontFromMid,
         );
+        let hiddenBackPos: Vec3 | null = null;
+
+        // Enforce strict pocket cavity bounds (behind Pocket_Outer/Side_Flap, ahead of Pocket_Inner) during visual tucking
+        if (clampedT > 3.5 && clampedT < 4 && isTuck4b && explodeLayers < 0.99) {
+          let front0 = mirror3DForOctant(frontPos, facet.octant);
+          const flatN0 = mirror3DForOctant(flatN, facet.octant);
+          let back0 = vec3(
+            front0.x - flatN0.x * tLocal,
+            front0.y - flatN0.y * tLocal,
+            front0.z - flatN0.z * tLocal,
+          );
+          const inPocketBlend = smoothstep01(clamp01((0.004 - (front0.x + front0.y)) / 0.008));
+          if (inPocketBlend > 0) {
+            const s4 = clamp01(clampedT - 3);
+            const r4Tuck = getFoldStackRank(baseName, 4);
+            const alpha = computeStage4MouthLift(clampedT) * Math.PI;
+            const wl = smoothstep01(clamp01((s4 - 0.35) / 0.35));
+            const rOuterPkt = 4 * (1 - wl) + 8 * wl;
+            const cosA = Math.max(1e-4, Math.cos(alpha));
+            const dxLifted = Math.max(0, front0.x + 0.125);
+            const xFlat = -0.125 + dxLifted / cosA;
+            const dDiagFlat = Math.max(0, -(xFlat + front0.y) / Math.SQRT2);
+            const margin = isRealPaper ? 0.052 : 0.008;
+            const rawEnvOuter = clamp01(Math.min(dxLifted / cosA, dDiagFlat) / margin);
+            const envOuter = rawEnvOuter + explodeLayers * (1 - rawEnvOuter);
+            const zCeiling =
+              -dxLifted * Math.tan(alpha) - rOuterPkt * foldStep * envOuter * cosA;
+            const gapTol = Math.max(0.0002, foldStep - thickness);
+            const plyClearance =
+              ((7 - r4Tuck) * foldStep + gapTol) * envOuter +
+              0.0005 * Math.sin(clamp01((s4 - 0.5) * 2) * Math.PI) * clamp01(dxLifted / 0.03);
+            const minAllowedZ = Math.min(0, zCeiling + plyClearance);
+
+            // Floor bound: keep tucked plies strictly ahead of Pocket_Inner front face (r=3) once inside pocket
+            const dDiagFloor = Math.max(0, -(front0.x + front0.y) / Math.SQRT2);
+            const rawEnvFloor = clamp01(Math.min(dxLifted, dDiagFloor) / margin);
+            const envFloor = rawEnvFloor + explodeLayers * (1 - rawEnvFloor);
+            const zFloor = -(thickness + 3 * foldStep) * envFloor;
+            const maxAllowedZ = zFloor - ((r4Tuck - 4) * foldStep + gapTol) * envFloor;
+
+            const maxPlyZ = Math.max(front0.z, back0.z);
+            if (maxPlyZ > maxAllowedZ) {
+              const downZ = (maxAllowedZ - maxPlyZ) * inPocketBlend * (1 - explodeLayers);
+              front0 = vec3(front0.x, front0.y, front0.z + downZ);
+              back0 = vec3(back0.x, back0.y, back0.z + downZ);
+            }
+            const minPlyZ = Math.min(front0.z, back0.z);
+            if (minPlyZ < minAllowedZ) {
+              const upZ = (minAllowedZ - minPlyZ) * inPocketBlend * (1 - explodeLayers);
+              front0 = vec3(front0.x, front0.y, Math.min(0, front0.z + upZ));
+              back0 = vec3(back0.x, back0.y, Math.min(0, back0.z + upZ));
+            }
+            frontPos = mirror3DForOctant(front0, facet.octant);
+          }
+          hiddenBackPos = mirror3DForOctant(back0, facet.octant);
+        }
+
         return {
           frontPos,
+          hiddenBackPos,
           localThickness: tLocal,
           smoothNorm: flatN,
           ao,
@@ -937,17 +1060,22 @@ export function evaluateFoldMesh(
       }
 
       // Stage 4 -> 5 transition & t = 5 cube
-      const rawEnv4 = computeCreaseEnvelopeOct0(pt.pos0, pt.posPreS4b, 4, isRealPaper);
+      const rawEnv4 = computeCreaseEnvelopeOct0(
+        pt.pos0,
+        pt.posPreS4b,
+        pt.posPreMouthLift,
+        4,
+        isRealPaper,
+        isOuterWingStage3,
+        baseName === 'Side_Flap',
+      );
       const env4 = rawEnv4 + explodeLayers * (1 - rawEnv4);
-      const t4CenterShift = (0.5 * thickness + rank4 * foldStep) * env4;
-      const t4FrontFromMid = 0.5 * thickness * env4;
+      const foldThick4 = explodeLayers > 0.01 ? thickness : thickness * 0.58;
+      const t4CenterShift = (0.5 * foldThick4 + rank4 * foldStep) * env4;
+      const t4FrontFromMid = 0.5 * foldThick4 * env4;
 
       if (clampedT > 4) {
-        // Compute un-pulled target x/y scale for edgeXFade and Flap_T4/T5 theta
-        const isReal = inflationMode === 'real_paper';
-        const hasPull = inflationMode === 'balloon' || isReal;
-        const cornerPull = hasPull ? 1 - (isReal ? 0.025 : 0.045) * smoothstep01(s5) : 1;
-        const unpulledX = cornerPull > 1e-6 ? pt.pos0.x / cornerPull : pt.pos0.x;
+        const unpulledX = cornerPull5 > 1e-6 ? pt.pos0.x / cornerPull5 : pt.pos0.x;
 
         let cubePin = 0;
         let tuckHingePin = 0;
@@ -982,8 +1110,12 @@ export function evaluateFoldMesh(
           tuckHingePin > 0 && !baseName.startsWith('Side_Center');
         const flapCenterMatch =
           isReal && isTuckHingeFacet ? 0.0026 * tuckHingePin * edgeXFade * sReal5 : 0;
+        const hiddenThickFactor =
+          explodeLayers > 0.01 ? 1 : (1 - s5Cube) + s5Cube * Math.min(0.25, cavityScale);
         const localThickness =
-          thickness * (env4 * (1 - s5Cube) + s5Cube * (facet.visibleAtT5 ? 1 : 1 - cubePin));
+          (foldThick4 * env4 * (1 - s5Cube) +
+            thickness * s5Cube * (facet.visibleAtT5 ? 1 : 1 - cubePin)) *
+          (facet.visibleAtT5 ? 1 : hiddenThickFactor);
         const polInwardShift =
           !facet.visibleAtT5 && polarity < 0
             ? localThickness * s5Cube * (1 - cubePin) * (1 - tuckHingePin)
@@ -992,7 +1124,9 @@ export function evaluateFoldMesh(
         let cubeOffset = 0;
         if (!facet.visibleAtT5) {
           cubeOffset =
-            -effectiveDepth * hiddenGap * (1 - cubePin) - flapCenterMatch - polInwardShift;
+            -effectiveDepth * hiddenGap * cavityScale * (1 - cubePin) -
+            flapCenterMatch -
+            polInwardShift;
         } else if (facet.role === 'side_center') {
           const centerW = clamp01((pt.uv0.y - 0.625) / 0.125);
           cubeOffset =
@@ -1007,34 +1141,72 @@ export function evaluateFoldMesh(
             : 1;
         const p0Shrunk = vec3(pt.pos0.x * shrink, pt.pos0.y * shrink, pt.pos0.z);
         const pWorld = mirror3DForOctant(p0Shrunk, facet.octant);
+        const frontExtra = t4FrontFromMid * (1 - s5Cube);
 
-        // Keep Flap_T4/T5 rotated inward along Bottom's rotated normal before s5 > 0.78 so tips never cross z > 0
-        let activeOutRef = outwardRef;
-        let offsetBlend = s5Cube;
+        let frontPos: Vec3;
         if (baseName === 'Flap_T4' || baseName === 'Flap_T5') {
-          const sOpen = smoothstep01(clamp01(s5 / 0.82));
           const theta =
             s5 <= 0.82
-              ? sOpen * (Math.PI / 2)
+              ? sOpen5 * (Math.PI / 2)
               : Math.PI / 2 + smoothstep01((s5 - 0.82) / 0.18) * (Math.PI / 2);
-          const flapNormalWorld = mirror3DForOctant(
-            vec3(0, -Math.sin(theta), Math.cos(theta)),
+          const t4Dir = mirror3DForOctant(
+            vec3(0, Math.sin(theta), -Math.cos(theta)),
             facet.octant,
           );
-          activeOutRef = normalize3(lerp3(flapNormalWorld, outwardRef, tuckHingePin));
-          const s5Tuck = smoothstep01(clamp01((s5 - 0.75) / 0.25));
-          offsetBlend = tuckHingePin * s5Cube + (1 - tuckHingePin) * s5Tuck;
+          const t4BlendDir = normalize3(lerp3(t4Dir, outwardRef, tuckHingePin));
+          const s5Tuck = smoothstep01(clamp01((s5 - 0.84) / 0.16));
+          const offsetBlend = tuckHingePin * s5Cube + (1 - tuckHingePin) * s5Tuck;
+          const offT4 = t4CenterShift * (1 - offsetBlend);
+          const offT5 = cubeOffset * offsetBlend;
+          frontPos = vec3(
+            pWorld.x + t4BlendDir.x * offT4 + outwardRef.x * offT5 + flatN.x * frontExtra,
+            pWorld.y + t4BlendDir.y * offT4 + outwardRef.y * offT5 + flatN.y * frontExtra,
+            pWorld.z + t4BlendDir.z * offT4 + outwardRef.z * offT5 + flatN.z * frontExtra,
+          );
+        } else {
+          const totalOffAlongOutRef = t4CenterShift * (1 - s5Cube) + cubeOffset * s5Cube;
+          frontPos = vec3(
+            pWorld.x + outwardRef.x * totalOffAlongOutRef + flatN.x * frontExtra,
+            pWorld.y + outwardRef.y * totalOffAlongOutRef + flatN.y * frontExtra,
+            pWorld.z + outwardRef.z * totalOffAlongOutRef + flatN.z * frontExtra,
+          );
         }
 
-        const totalOffAlongOutRef = t4CenterShift * (1 - offsetBlend) + cubeOffset * offsetBlend;
-        const frontExtra = t4FrontFromMid * (1 - s5Cube);
-        const frontPos = vec3(
-          pWorld.x + activeOutRef.x * totalOffAlongOutRef + flatN.x * frontExtra,
-          pWorld.y + activeOutRef.y * totalOffAlongOutRef + flatN.y * frontExtra,
-          pWorld.z + activeOutRef.z * totalOffAlongOutRef + flatN.z * frontExtra,
-        );
+        let hiddenBackPos: Vec3 | null = null;
+        if (!facet.visibleAtT5) {
+          const clampHidden0 = (p0: Vec3): Vec3 => {
+            const z0 = p0.z > 0 ? p0.z * explodeLayers : p0.z;
+            const az = Math.abs(z0);
+            const safeWallX =
+              CUBE_HALF_SIZE *
+              ((1 - cosB5) +
+                cosB5 * clamp01(az / Math.max(1e-4, CUBE_HALF_SIZE * sinB5 * cornerPull5))) *
+              cornerPull5;
+            const maxAbsX = safeWallX * (wallInset * (1 - cubePin) + cubePin);
+            const absX = Math.abs(p0.x);
+            const x0 =
+              cubePin < 0.999 && absX > maxAbsX
+                ? Math.sign(p0.x || -1) * (maxAbsX * (1 - explodeLayers) + absX * explodeLayers)
+                : p0.x;
+            return vec3(x0, p0.y, z0);
+          };
+
+          const rawFront0 = mirror3DForOctant(frontPos, facet.octant);
+          const clampedFront0 = clampHidden0(rawFront0);
+          frontPos = mirror3DForOctant(clampedFront0, facet.octant);
+
+          const flatN0 = mirror3DForOctant(flatN, facet.octant);
+          const rawBack0 = vec3(
+            clampedFront0.x - flatN0.x * localThickness,
+            clampedFront0.y - flatN0.y * localThickness,
+            clampedFront0.z - flatN0.z * localThickness,
+          );
+          hiddenBackPos = mirror3DForOctant(clampHidden0(rawBack0), facet.octant);
+        }
+
         return {
           frontPos,
+          hiddenBackPos,
           localThickness,
           smoothNorm: vec3(
             pt.smoothNormal.x * polarity,
@@ -1047,6 +1219,7 @@ export function evaluateFoldMesh(
 
       return {
         frontPos: pt.pos,
+        hiddenBackPos: null,
         localThickness: thickness,
         smoothNorm: flatN,
         ao,
@@ -1062,9 +1235,14 @@ export function evaluateFoldMesh(
         const fx = v.frontPos.x;
         const fy = v.frontPos.y;
         const fz = v.frontPos.z;
-        const bx = fx - flatN.x * v.localThickness;
-        const by = fy - flatN.y * v.localThickness;
-        const bz = fz - flatN.z * v.localThickness;
+        const bp = v.hiddenBackPos ?? vec3(
+          fx - flatN.x * v.localThickness,
+          fy - flatN.y * v.localThickness,
+          fz - flatN.z * v.localThickness,
+        );
+        const bx = bp.x;
+        const by = bp.y;
+        const bz = bp.z;
         fPts.push(vec3(fx, fy, fz));
         bPts.push(vec3(bx, by, bz));
 
@@ -1136,6 +1314,7 @@ export function evaluateFoldMesh(
     } else {
       // Build (sub + 1) x (sub + 1) triangular lattice on barycentric coordinates (i, j)
       const gridPos: Vec3[][] = [];
+      const gridHiddenBack: (Vec3 | null)[][] = [];
       const gridBackPos: Vec3[][] = [];
       const gridNorm: Vec3[][] = [];
       const gridUv: Vec2[][] = [];
@@ -1143,6 +1322,7 @@ export function evaluateFoldMesh(
       const gridThick: number[][] = [];
       for (let i = 0; i <= sub; i++) {
         const rowP: Vec3[] = [];
+        const rowHB: (Vec3 | null)[] = [];
         const rowN: Vec3[] = [];
         const rowU: Vec2[] = [];
         const rowAo: number[] = [];
@@ -1157,12 +1337,14 @@ export function evaluateFoldMesh(
           };
           const v = evalLayeredVertex(uvPt);
           rowP.push(v.frontPos);
+          rowHB.push(v.hiddenBackPos);
           rowN.push(v.smoothNorm);
           rowU.push(uvPt);
           rowAo.push(v.ao);
           rowThick.push(v.localThickness);
         }
         gridPos.push(rowP);
+        gridHiddenBack.push(rowHB);
         gridNorm.push(rowN);
         gridUv.push(rowU);
         gridAo.push(rowAo);
@@ -1219,19 +1401,24 @@ export function evaluateFoldMesh(
       for (let i = 0; i <= sub; i++) {
         const rowB: Vec3[] = [];
         for (let j = 0; j <= sub - i; j++) {
-          const pFront = gridPos[i]![j]!;
-          const localT = gridThick[i]![j]!;
-          const nBackDir =
-            clampedT <= 4 || !facet.visibleAtT5
-              ? flatN
-              : gridNorm[i]![j]!;
-          rowB.push(
-            vec3(
-              pFront.x - nBackDir.x * localT,
-              pFront.y - nBackDir.y * localT,
-              pFront.z - nBackDir.z * localT,
-            ),
-          );
+          const hiddenBack = gridHiddenBack[i]![j] ?? null;
+          if (hiddenBack !== null) {
+            rowB.push(hiddenBack);
+          } else {
+            const pFront = gridPos[i]![j]!;
+            const localT = gridThick[i]![j]!;
+            const nBackDir =
+              clampedT <= 4 || !facet.visibleAtT5
+                ? flatN
+                : gridNorm[i]![j]!;
+            rowB.push(
+              vec3(
+                pFront.x - nBackDir.x * localT,
+                pFront.y - nBackDir.y * localT,
+                pFront.z - nBackDir.z * localT,
+              ),
+            );
+          }
         }
         gridBackPos.push(rowB);
       }

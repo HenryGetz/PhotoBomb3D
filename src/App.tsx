@@ -31,16 +31,20 @@ import {
   cycleOrientationForSlotTarget,
   describePaperPlacement,
   evaluateRoundTripFaces,
+  findOrientationForBlowholeAndFront,
   findOrientationForSlotTarget,
   generateCalibrationCubeFaces,
   generateGraticuleGlobePanorama,
   generateProceduralGrassCubeFaces,
+  isAdjacentFace,
   sampleTargetTextureAt3D,
   stepCubeOrientation,
+  syncKeepFrontSeamFree,
   type BakeResult,
   type CubeOrientationStep,
   type CubeTextureFaces,
   type EquirectangularRotation,
+  type PhysicalSlotAssignment,
   type PoleRollDeg,
   type RoundTripVerificationReport,
   type TargetTextureSource,
@@ -64,6 +68,7 @@ import {
 import {
   SheetInspector2D,
   WaterbombViewport,
+  type GuidedPreviewRole,
   type ViewportMode,
   type WaterbombViewerController,
 } from './viewer/index.ts';
@@ -156,6 +161,7 @@ export const App: React.FC = () => {
   const [poleRollDeg, setPoleRollDeg] = useState<PoleRollDeg>(
     () => findOrientationForSlotTarget('front', 'right').poleRollDeg,
   );
+  const [frontFace, setFrontFace] = useState<CubeFaceId>('front');
   const [keepFrontSeamFree, setKeepFrontSeamFree] = useState(true);
 
   // 6 individual faces + per-face transforms
@@ -207,7 +213,14 @@ export const App: React.FC = () => {
   const [selectedPhysicalSlot, setSelectedPhysicalSlot] = useState<CubeFaceId | null>(null);
   const [hoveredTargetFace, setHoveredTargetFace] = useState<CubeFaceId | null>(null);
   const [hoveredPhysicalSlot, setHoveredPhysicalSlot] = useState<CubeFaceId | null>(null);
+  const [hoveredMiniNetFace, setHoveredMiniNetFace] = useState<CubeFaceId | null>(null);
   const [lastPickedPane, setLastPickedPane] = useState<'left' | 'right' | null>(null);
+
+  // Guided 2-step face picker state
+  const [guidedMapStep, setGuidedMapStep] = useState<null | 'blowhole' | 'front'>(null);
+  const [guidedBlowholeFace, setGuidedBlowholeFace] = useState<CubeFaceId | null>(null);
+  const [hoveredGuidedTarget, setHoveredGuidedTarget] = useState<CubeFaceId | null>(null);
+  const guidedPrevFoldTRef = useRef<number | null>(null);
 
   // Progressive-disclosure popovers, drawers & drag-drop states
   const [showDiagnosticsPopover, setShowDiagnosticsPopover] = useState(false);
@@ -328,10 +341,7 @@ export const App: React.FC = () => {
     return describePaperPlacement(blowholeFace, poleRollDeg);
   }, [activeSource, blowholeFace, poleRollDeg]);
 
-  const primaryFrontTargetFace = useMemo<CubeFaceId>(() => {
-    const frontSlot: CubeFaceId = keepFrontSeamFree ? 'right' : 'front';
-    return slotAssignments?.find((s) => s.physicalSlot === frontSlot)?.targetFace ?? 'front';
-  }, [slotAssignments, keepFrontSeamFree]);
+  const primaryFrontTargetFace = frontFace;
 
   // Preset loader — await async images before flipping activePreset so React batches cleanly
   const resetFaceTransforms = useCallback(
@@ -351,14 +361,23 @@ export const App: React.FC = () => {
     const seamless = findOrientationForSlotTarget('front', 'right');
     setBlowholeFace(seamless.blowholeFace);
     setPoleRollDeg(seamless.poleRollDeg);
+    setFrontFace('front');
     setKeepFrontSeamFree(true);
     setSelectedTargetFace('front');
     setSelectedPhysicalSlot(null);
   }, []);
 
+  const clearGuidedState = useCallback(() => {
+    setGuidedMapStep(null);
+    setGuidedBlowholeFace(null);
+    setHoveredGuidedTarget(null);
+    guidedPrevFoldTRef.current = null;
+  }, []);
+
   const selectPreset = useCallback(
     async (preset: PresetId) => {
       setUploadedLabel(null);
+      clearGuidedState();
       if (preset === 'calibration') {
         setActivePreset(preset);
         setInputTab('presets');
@@ -400,7 +419,7 @@ export const App: React.FC = () => {
         setDirectSheetOverride(sheet);
       }
     },
-    [applySeamlessFrontOrientation, resetFaceTransforms],
+    [applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms],
   );
 
   // Run Web Worker bake whenever activeSource or bake settings change
@@ -558,6 +577,55 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(raf);
   }, [isPlaying]);
 
+  const startGuidedMapping = useCallback(() => {
+    if (!transformedFacesForNet) return;
+    setIsPlaying(false);
+    if (guidedMapStep === null) {
+      guidedPrevFoldTRef.current = foldT;
+    }
+    setViewportMode('simulator');
+    setFoldT(5);
+    setGuidedMapStep('blowhole');
+    setGuidedBlowholeFace(null);
+    setHoveredGuidedTarget(null);
+  }, [transformedFacesForNet, guidedMapStep, foldT]);
+
+  const cancelGuidedMapping = useCallback(() => {
+    setGuidedMapStep(null);
+    setGuidedBlowholeFace(null);
+    setHoveredGuidedTarget(null);
+    if (guidedPrevFoldTRef.current !== null) {
+      setFoldT(guidedPrevFoldTRef.current);
+      guidedPrevFoldTRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (guidedMapStep === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') cancelGuidedMapping();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [guidedMapStep, cancelGuidedMapping]);
+
+  const confirmGuidedFront = useCallback(
+    (clickedTarget: CubeFaceId) => {
+      if (!guidedBlowholeFace || !isAdjacentFace(guidedBlowholeFace, clickedTarget)) return;
+      const next = findOrientationForBlowholeAndFront(guidedBlowholeFace, clickedTarget);
+      setFrontFace(clickedTarget);
+      setBlowholeFace(next.blowholeFace);
+      setPoleRollDeg(next.poleRollDeg);
+      setKeepFrontSeamFree(
+        syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, clickedTarget),
+      );
+      setSelectedTargetFace(clickedTarget);
+      setSelectedPhysicalSlot('right');
+      clearGuidedState();
+    },
+    [guidedBlowholeFace, clearGuidedState],
+  );
+
   // Expose Playwright E2E test hooks
   useEffect(() => {
     const api = {
@@ -569,21 +637,22 @@ export const App: React.FC = () => {
       setShowUvOverlay,
       setShowCreases3D,
       setShowSeamMap,
-      setBlowholeFace,
+      setBlowholeFace: (face: CubeFaceId) => {
+        setBlowholeFace(face);
+        setKeepFrontSeamFree(syncKeepFrontSeamFree(face, poleRollDeg, frontFace));
+      },
       setPoleRollDeg: (roll: PoleRollDeg) => {
         setPoleRollDeg(roll);
-        if (blowholeFace === 'bottom') {
-          setKeepFrontSeamFree(roll === 90 || roll === 270);
-        }
+        setKeepFrontSeamFree(syncKeepFrontSeamFree(blowholeFace, roll, frontFace));
       },
       stepOrientation: (move: CubeOrientationStep) => {
         const next = stepCubeOrientation(blowholeFace, poleRollDeg, move);
         setBlowholeFace(next.blowholeFace);
         setPoleRollDeg(next.poleRollDeg);
-        setKeepFrontSeamFree(
-          next.blowholeFace === 'bottom' && (next.poleRollDeg === 90 || next.poleRollDeg === 270),
-        );
+        setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, frontFace));
       },
+      startGuidedMapping,
+      cancelGuidedMapping,
       setCameraSpherical: (azimDeg: number, elevDeg: number, radius = 0.72) => {
         viewerCtrlRef.current?.setCameraSpherical(azimDeg, elevDeg, radius);
       },
@@ -610,10 +679,13 @@ export const App: React.FC = () => {
         showSeamMap,
         blowholeFace,
         poleRollDeg,
+        frontFace,
         keepFrontSeamFree,
         selectedTargetFace,
         selectedPhysicalSlot,
         syncCompareCameras,
+        guidedMapStep,
+        guidedBlowholeFace,
       }),
     };
     (window as unknown as Record<string, unknown>).__waterbombTestHooks = api;
@@ -629,10 +701,15 @@ export const App: React.FC = () => {
     showSeamMap,
     blowholeFace,
     poleRollDeg,
+    frontFace,
     keepFrontSeamFree,
     selectedTargetFace,
     selectedPhysicalSlot,
     syncCompareCameras,
+    guidedMapStep,
+    guidedBlowholeFace,
+    startGuidedMapping,
+    cancelGuidedMapping,
   ]);
 
   // Two-way interactive face <-> paper-slot pairing & per-face art rotation
@@ -646,14 +723,156 @@ export const App: React.FC = () => {
     return activeSlotForSelectedTarget?.physicalSlot ?? null;
   }, [selectedPhysicalSlot, activeSlotForSelectedTarget]);
 
+  const targetToCurrentSlot = useMemo(() => {
+    const map = {} as Record<CubeFaceId, CubeFaceId>;
+    for (const f of CUBE_FACE_IDS) {
+      map[f] = slotAssignments?.find((s) => s.targetFace === f)?.physicalSlot ?? f;
+    }
+    return map;
+  }, [slotAssignments]);
+
+  const currentSlotToTarget = useMemo(() => {
+    const map = {} as Record<CubeFaceId, CubeFaceId>;
+    for (const s of CUBE_FACE_IDS) {
+      map[s] = slotAssignments?.find((a) => a.physicalSlot === s)?.targetFace ?? s;
+    }
+    return map;
+  }, [slotAssignments]);
+
+  const guidedEligibleTargets = useMemo<ReadonlySet<CubeFaceId> | null>(() => {
+    if (guidedMapStep !== 'front' || !guidedBlowholeFace) return null;
+    return new Set(CUBE_FACE_IDS.filter((f) => isAdjacentFace(guidedBlowholeFace, f)));
+  }, [guidedMapStep, guidedBlowholeFace]);
+
+  const guidedCandidateSlots = useMemo<ReadonlySet<CubeFaceId> | null>(() => {
+    if (!guidedEligibleTargets) return null;
+    return new Set(Array.from(guidedEligibleTargets, (tf) => targetToCurrentSlot[tf]));
+  }, [guidedEligibleTargets, targetToCurrentSlot]);
+
+  const guidedPreviewData = useMemo<{
+    netSlotAssignments?: readonly PhysicalSlotAssignment[];
+    scenePlacements: Partial<Record<CubeFaceId, GuidedPreviewRole>> | null;
+    previewFrontTarget: CubeFaceId | null;
+  }>(() => {
+    if (
+      guidedMapStep !== 'front' ||
+      !guidedBlowholeFace ||
+      !hoveredGuidedTarget ||
+      !guidedEligibleTargets?.has(hoveredGuidedTarget)
+    ) {
+      return { netSlotAssignments: undefined, scenePlacements: null, previewFrontTarget: null };
+    }
+    const orient = findOrientationForBlowholeAndFront(guidedBlowholeFace, hoveredGuidedTarget);
+    const slots = describePaperPlacement(orient.blowholeFace, orient.poleRollDeg);
+    const scenePlacements: Partial<Record<CubeFaceId, GuidedPreviewRole>> = {};
+    for (const item of slots) {
+      const curSlot = targetToCurrentSlot[item.targetFace];
+      if (item.seamType === 'blowhole') {
+        scenePlacements[curSlot] = 'blowhole';
+      } else if (item.targetFace === hoveredGuidedTarget) {
+        scenePlacements[curSlot] = 'front';
+      } else if (item.seamType === 'seamless') {
+        scenePlacements[curSlot] = 'clean';
+      } else {
+        scenePlacements[curSlot] = 'pocket';
+      }
+    }
+    return {
+      netSlotAssignments: slots,
+      scenePlacements,
+      previewFrontTarget: hoveredGuidedTarget,
+    };
+  }, [
+    guidedMapStep,
+    guidedBlowholeFace,
+    hoveredGuidedTarget,
+    guidedEligibleTargets,
+    targetToCurrentSlot,
+  ]);
+
+  const handleSetFrontFace = useCallback(
+    (target: CubeFaceId) => {
+      const slot = keepFrontSeamFree ? 'right' : 'front';
+      const next = findOrientationForSlotTarget(target, slot);
+      setFrontFace(target);
+      setBlowholeFace(next.blowholeFace);
+      setPoleRollDeg(next.poleRollDeg);
+      setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, target));
+      setSelectedTargetFace(target);
+      setSelectedPhysicalSlot(slot);
+    },
+    [keepFrontSeamFree],
+  );
+
+  const applyBlowholePlacement = useCallback(
+    (targetBlowhole: CubeFaceId) => {
+      const fallbackOrder: readonly CubeFaceId[] = [
+        'front',
+        'right',
+        'top',
+        'left',
+        'back',
+        'bottom',
+      ];
+      if (keepFrontSeamFree) {
+        const desiredFront = isAdjacentFace(targetBlowhole, frontFace)
+          ? frontFace
+          : (fallbackOrder.find((f) => isAdjacentFace(targetBlowhole, f)) ?? 'front');
+        const next = findOrientationForBlowholeAndFront(targetBlowhole, desiredFront);
+        setFrontFace(desiredFront);
+        setBlowholeFace(next.blowholeFace);
+        setPoleRollDeg(next.poleRollDeg);
+        setKeepFrontSeamFree(
+          syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, desiredFront),
+        );
+        setSelectedPhysicalSlot(null);
+        return;
+      }
+
+      const nextFront =
+        targetBlowhole === frontFace
+          ? (fallbackOrder.find((f) => isAdjacentFace(targetBlowhole, f)) ?? 'front')
+          : frontFace;
+      let resolved: { blowholeFace: CubeFaceId; poleRollDeg: PoleRollDeg } | null = null;
+      if (isAdjacentFace(targetBlowhole, nextFront)) {
+        for (const r of [0, 90, 180, 270] as const satisfies readonly PoleRollDeg[]) {
+          const hit = describePaperPlacement(targetBlowhole, r).find(
+            (s) => s.physicalSlot === 'front',
+          );
+          if (hit?.targetFace === nextFront) {
+            resolved = { blowholeFace: targetBlowhole, poleRollDeg: r };
+            break;
+          }
+        }
+      }
+      const next = resolved ?? findOrientationForSlotTarget(targetBlowhole, 'bottom');
+      setFrontFace(nextFront);
+      setBlowholeFace(next.blowholeFace);
+      setPoleRollDeg(next.poleRollDeg);
+      setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, nextFront));
+      setSelectedPhysicalSlot(null);
+    },
+    [keepFrontSeamFree, frontFace],
+  );
+
   const handleSelectTargetFaceFromUi = useCallback(
     (face: CubeFaceId) => {
+      if (guidedMapStep === 'blowhole') {
+        setGuidedBlowholeFace(face);
+        setGuidedMapStep('front');
+        setHoveredGuidedTarget(null);
+        return;
+      }
+      if (guidedMapStep === 'front') {
+        confirmGuidedFront(face);
+        return;
+      }
       setSelectedTargetFace(face);
       const mappedSlot = slotAssignments?.find((s) => s.targetFace === face)?.physicalSlot ?? null;
       setSelectedPhysicalSlot(mappedSlot);
       setLastPickedPane(null);
     },
-    [slotAssignments],
+    [guidedMapStep, confirmGuidedFront, slotAssignments],
   );
 
   const handleSelectTargetFace = useCallback(
@@ -665,11 +884,13 @@ export const App: React.FC = () => {
         activeSource?.mode === 'cube'
       ) {
         const next = findOrientationForSlotTarget(face, selectedPhysicalSlot);
+        const nextFront =
+          selectedPhysicalSlot === 'right' || selectedPhysicalSlot === 'front' ? face : frontFace;
+        setFrontFace(nextFront);
         setBlowholeFace(next.blowholeFace);
         setPoleRollDeg(next.poleRollDeg);
+        setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, nextFront));
         setSelectedTargetFace(face);
-        if (selectedPhysicalSlot === 'right') setKeepFrontSeamFree(true);
-        else if (selectedPhysicalSlot === 'front') setKeepFrontSeamFree(false);
         setLastPickedPane(null);
         return;
       }
@@ -678,11 +899,23 @@ export const App: React.FC = () => {
       setSelectedPhysicalSlot(mappedSlot);
       setLastPickedPane(viewportMode === 'compare' ? 'left' : null);
     },
-    [viewportMode, lastPickedPane, selectedPhysicalSlot, activeSource, slotAssignments],
+    [viewportMode, lastPickedPane, selectedPhysicalSlot, activeSource, slotAssignments, frontFace],
   );
 
   const handleSelectPhysicalSlot = useCallback(
     (slot: CubeFaceId) => {
+      if (guidedMapStep === 'blowhole') {
+        const target = currentSlotToTarget[slot];
+        setGuidedBlowholeFace(target);
+        setGuidedMapStep('front');
+        setHoveredGuidedTarget(null);
+        return;
+      }
+      if (guidedMapStep === 'front') {
+        const target = currentSlotToTarget[slot];
+        confirmGuidedFront(target);
+        return;
+      }
       if (
         viewportMode === 'compare' &&
         lastPickedPane === 'left' &&
@@ -690,11 +923,12 @@ export const App: React.FC = () => {
         activeSource?.mode === 'cube'
       ) {
         const next = findOrientationForSlotTarget(selectedTargetFace, slot);
+        const nextFront = slot === 'right' || slot === 'front' ? selectedTargetFace : frontFace;
+        setFrontFace(nextFront);
         setBlowholeFace(next.blowholeFace);
         setPoleRollDeg(next.poleRollDeg);
+        setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, nextFront));
         setSelectedPhysicalSlot(slot);
-        if (slot === 'right') setKeepFrontSeamFree(true);
-        else if (slot === 'front') setKeepFrontSeamFree(false);
         setLastPickedPane(null);
         return;
       }
@@ -703,7 +937,17 @@ export const App: React.FC = () => {
       if (occupant) setSelectedTargetFace(occupant);
       setLastPickedPane(viewportMode === 'compare' ? 'right' : null);
     },
-    [viewportMode, lastPickedPane, selectedTargetFace, activeSource, slotAssignments],
+    [
+      guidedMapStep,
+      currentSlotToTarget,
+      confirmGuidedFront,
+      viewportMode,
+      lastPickedPane,
+      selectedTargetFace,
+      activeSource,
+      slotAssignments,
+      frontFace,
+    ],
   );
 
   const handleRotateSelectedArt90 = useCallback(() => {
@@ -719,12 +963,25 @@ export const App: React.FC = () => {
 
   const handleCycleCubeInSlot90 = useCallback(() => {
     if (!slotAssignments) return;
-    const target = selectedTargetFace ?? 'front';
-    const slot = selectedPhysicalSlot ?? slotAssignments.find((s) => s.targetFace === target)?.physicalSlot ?? 'front';
+    const target = selectedTargetFace ?? frontFace;
+    const slot =
+      slotAssignments.find((s) => s.targetFace === target)?.physicalSlot ??
+      selectedPhysicalSlot ??
+      'right';
     const next = cycleOrientationForSlotTarget(target, slot, blowholeFace, poleRollDeg);
     setBlowholeFace(next.blowholeFace);
     setPoleRollDeg(next.poleRollDeg);
-  }, [slotAssignments, selectedTargetFace, selectedPhysicalSlot, blowholeFace, poleRollDeg]);
+    setKeepFrontSeamFree(syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, frontFace));
+    setSelectedTargetFace(target);
+    setSelectedPhysicalSlot(slot);
+  }, [
+    slotAssignments,
+    selectedTargetFace,
+    selectedPhysicalSlot,
+    frontFace,
+    blowholeFace,
+    poleRollDeg,
+  ]);
 
   const bakeInBackgroundWorker = useCallback(
     (source: TargetTextureSource, options: { resolution: number; sheetSizeMm: number; bleedMm: number; supersample: 1 | 2 }) =>
@@ -887,6 +1144,7 @@ export const App: React.FC = () => {
     if (files.length === 0) return;
 
     if (files.length >= 6) {
+      clearGuidedState();
       const decoded = await Promise.all(
         files.slice(0, 6).map(async (f) => ({ name: f.name.toLowerCase(), buf: await fileToRgba(f) })),
       );
@@ -917,6 +1175,7 @@ export const App: React.FC = () => {
     }
 
     const file = files[0]!;
+    clearGuidedState();
     const buf = await fileToRgba(file);
     setDirectSheetOverride(null);
     resetFaceTransforms();
@@ -930,7 +1189,7 @@ export const App: React.FC = () => {
       applySeamlessFrontOrientation();
       setInputTab('cross');
     }
-  }, [rawFaces, applySeamlessFrontOrientation, resetFaceTransforms]);
+  }, [rawFaces, applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms]);
 
   const currentStageIndex = FOLD_STAGES.reduce(
     (bestIdx, s, idx) => (Math.abs(s.t - foldT) < Math.abs(FOLD_STAGES[bestIdx]!.t - foldT) ? idx : bestIdx),
@@ -982,7 +1241,10 @@ export const App: React.FC = () => {
             <button
               type="button"
               className={`segmented-btn ${viewportMode === 'sheet' ? 'active' : ''}`}
-              onClick={() => setViewportMode('sheet')}
+              onClick={() => {
+                if (guidedMapStep !== null) cancelGuidedMapping();
+                setViewportMode('sheet');
+              }}
             >
               Print Sheet (2D)
             </button>
@@ -1038,6 +1300,7 @@ export const App: React.FC = () => {
                     className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
                     style={{ justifyContent: 'flex-start' }}
                     onClick={() => {
+                      if (guidedMapStep !== null) cancelGuidedMapping();
                       setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'));
                       setShowDiagnosticsPopover(false);
                     }}
@@ -1080,6 +1343,7 @@ export const App: React.FC = () => {
                             className={`btn btn-sm ${blowholeFace === 'bottom' && poleRollDeg === 0 && !keepFrontSeamFree ? 'active-pill' : ''}`}
                             style={{ fontSize: 10, padding: '3px 5px' }}
                             onClick={() => {
+                              setFrontFace('front');
                               setBlowholeFace('bottom');
                               setPoleRollDeg(0);
                               setKeepFrontSeamFree(false);
@@ -1094,6 +1358,7 @@ export const App: React.FC = () => {
                             style={{ fontSize: 10, padding: '3px 5px' }}
                             onClick={() => {
                               const next = findOrientationForSlotTarget('front', 'right');
+                              setFrontFace('front');
                               setBlowholeFace(next.blowholeFace);
                               setPoleRollDeg(next.poleRollDeg);
                               setKeepFrontSeamFree(true);
@@ -1108,9 +1373,12 @@ export const App: React.FC = () => {
                             style={{ fontSize: 10, padding: '3px 5px' }}
                             onClick={() => {
                               const next = findOrientationForSlotTarget('front', 'top');
+                              setFrontFace('front');
                               setBlowholeFace(next.blowholeFace);
                               setPoleRollDeg(next.poleRollDeg);
-                              setKeepFrontSeamFree(false);
+                              setKeepFrontSeamFree(
+                                syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, 'front'),
+                              );
                               setSelectedPhysicalSlot(null);
                             }}
                           >
@@ -1138,8 +1406,7 @@ export const App: React.FC = () => {
                                 setBlowholeFace(next.blowholeFace);
                                 setPoleRollDeg(next.poleRollDeg);
                                 setKeepFrontSeamFree(
-                                  next.blowholeFace === 'bottom' &&
-                                    (next.poleRollDeg === 90 || next.poleRollDeg === 270),
+                                  syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, frontFace),
                                 );
                                 setSelectedPhysicalSlot(null);
                               }}
@@ -1185,7 +1452,9 @@ export const App: React.FC = () => {
                                     const next = findOrientationForSlotTarget(slot.targetFace, targetSlot);
                                     setBlowholeFace(next.blowholeFace);
                                     setPoleRollDeg(next.poleRollDeg);
-                                    setKeepFrontSeamFree(targetSlot === 'right');
+                                    setKeepFrontSeamFree(
+                                      syncKeepFrontSeamFree(next.blowholeFace, next.poleRollDeg, frontFace),
+                                    );
                                     setSelectedPhysicalSlot(null);
                                   }}
                                 >
@@ -1507,8 +1776,17 @@ export const App: React.FC = () => {
                   }}
                 >
                   {activeFace}
-                  {faceTransforms[activeFace].rotateDeg !== 0
-                    ? ` · ${faceTransforms[activeFace].rotateDeg}°`
+                  {activeSlotForSelectedTarget
+                    ? ` · ${
+                        activeSlotForSelectedTarget.seamType === 'seamless'
+                          ? 'Clean'
+                          : activeSlotForSelectedTarget.seamType === 'pocket'
+                            ? 'Pocket'
+                            : 'Blowhole'
+                      }`
+                    : ''}
+                  {activeSlotForSelectedTarget && activeSlotForSelectedTarget.rotationLabel !== 'Upright'
+                    ? ` · ${activeSlotForSelectedTarget.rotationLabel}`
                     : ''}
                 </span>
               )}
@@ -1518,10 +1796,48 @@ export const App: React.FC = () => {
               <>
                 <MiniCubeNet
                   faces={transformedFacesForNet}
-                  slotAssignments={slotAssignments}
-                  selectedFace={selectedTargetFace}
+                  slotAssignments={
+                    guidedMapStep === 'front'
+                      ? guidedPreviewData.netSlotAssignments
+                      : guidedMapStep === 'blowhole'
+                        ? undefined
+                        : slotAssignments
+                  }
+                  selectedFace={guidedMapStep ? null : selectedTargetFace}
                   blowholeFace={blowholeFace}
                   frontFace={primaryFrontTargetFace}
+                  hoveredFace={
+                    guidedMapStep
+                      ? hoveredGuidedTarget
+                      : (hoveredMiniNetFace ??
+                        (hoveredPhysicalSlot
+                          ? currentSlotToTarget[hoveredPhysicalSlot]
+                          : hoveredTargetFace))
+                  }
+                  onHoverFace={(face) => {
+                    if (guidedMapStep === 'front') {
+                      setHoveredGuidedTarget(face && guidedEligibleTargets?.has(face) ? face : null);
+                    } else if (guidedMapStep === 'blowhole') {
+                      setHoveredGuidedTarget(face);
+                    } else {
+                      setHoveredMiniNetFace(face);
+                    }
+                  }}
+                  eligibleFaces={guidedMapStep === 'front' ? guidedEligibleTargets : null}
+                  previewFrontFace={
+                    guidedMapStep === 'front'
+                      ? guidedPreviewData.previewFrontTarget
+                      : guidedMapStep === 'blowhole'
+                        ? null
+                        : undefined
+                  }
+                  previewBlowholeFace={
+                    guidedMapStep === 'blowhole'
+                      ? (hoveredGuidedTarget ?? blowholeFace)
+                      : guidedMapStep === 'front'
+                        ? guidedBlowholeFace
+                        : undefined
+                  }
                   onSelectFace={handleSelectTargetFaceFromUi}
                 />
 
@@ -1530,23 +1846,15 @@ export const App: React.FC = () => {
                     type="button"
                     className={`btn btn-sm ${primaryFrontTargetFace === activeFace ? 'active-pill' : ''}`}
                     title="Place this face onto the front viewing surface"
-                    onClick={() => {
-                      const next = findOrientationForSlotTarget(
-                        activeFace,
-                        keepFrontSeamFree ? 'right' : 'front',
-                      );
-                      setBlowholeFace(next.blowholeFace);
-                      setPoleRollDeg(next.poleRollDeg);
-                      setSelectedPhysicalSlot(null);
-                    }}
+                    onClick={() => handleSetFrontFace(activeFace)}
                   >
                     Set Front
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
-                    title="Rotate the selected face artwork 90° clockwise"
-                    onClick={handleRotateSelectedArt90}
+                    title="Rotate the entire 6-face cube layout 90° around the selected face"
+                    onClick={handleCycleCubeInSlot90}
                   >
                     <RotateCw size={11} />
                     Rotate 90°
@@ -1555,56 +1863,58 @@ export const App: React.FC = () => {
                     type="button"
                     className={`btn btn-sm ${blowholeFace === activeFace ? 'active-pill' : ''}`}
                     title="Move the small inflation hole onto this face"
-                    onClick={() => {
-                      setBlowholeFace(activeFace);
-                      setSelectedPhysicalSlot(null);
-                    }}
+                    onClick={() => applyBlowholePlacement(activeFace)}
                   >
                     Blowhole
                   </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                {inputTab === 'faces' ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${guidedMapStep !== null ? 'active-pill' : ''}`}
+                      title="Guided 2-click picker: choose blowhole face, then main front face"
+                      onClick={() =>
+                        guidedMapStep !== null ? cancelGuidedMapping() : startGuidedMapping()
+                      }
+                      data-testid="btn-pick-faces"
+                    >
+                      Pick Faces
+                    </button>
+                    <label
+                      className="btn btn-sm"
+                      style={{ cursor: 'pointer' }}
+                      title={`Replace image for ${activeFace} face`}
+                    >
+                      <Upload size={11} />
+                      Replace
+                      <input
+                        type="file"
+                        accept="image/*"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleFaceUpload(activeFace, f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                ) : (
                   <button
                     type="button"
-                    className={`btn btn-sm ${faceTransforms[activeFace].flipH ? 'active-pill' : ''}`}
-                    title="Mirror the selected face artwork horizontally"
+                    className={`btn btn-sm ${guidedMapStep !== null ? 'active-pill' : ''}`}
+                    style={{ width: '100%' }}
+                    title="Guided 2-click picker: choose blowhole face, then main front face"
                     onClick={() =>
-                      setFaceTransforms((prev) => ({
-                        ...prev,
-                        [activeFace]: { ...prev[activeFace], flipH: !prev[activeFace].flipH },
-                      }))
+                      guidedMapStep !== null ? cancelGuidedMapping() : startGuidedMapping()
                     }
-                  >
-                    Flip
-                  </button>
-                  <label
-                    className="btn btn-sm"
-                    style={{ cursor: 'pointer' }}
-                    title={`Replace image for ${activeFace} face`}
-                  >
-                    <Upload size={11} />
-                    Replace
-                    <input
-                      type="file"
-                      accept="image/*"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void handleFaceUpload(activeFace, f);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
-                    title="Visually pair cube faces onto the origami side by side"
-                    onClick={() => setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'))}
+                    data-testid="btn-pick-faces"
                   >
                     Pick Faces
                   </button>
-                </div>
+                )}
 
                 <label
                   className="field-row"
@@ -1623,10 +1933,14 @@ export const App: React.FC = () => {
                         const next = findOrientationForSlotTarget(hero, 'right');
                         setBlowholeFace(next.blowholeFace);
                         setPoleRollDeg(next.poleRollDeg);
+                        setFrontFace(hero);
                         setKeepFrontSeamFree(true);
                       } else {
-                        setBlowholeFace('bottom');
-                        setPoleRollDeg(0);
+                        const hero = primaryFrontTargetFace;
+                        const next = findOrientationForSlotTarget(hero, 'front');
+                        setBlowholeFace(next.blowholeFace);
+                        setPoleRollDeg(next.poleRollDeg);
+                        setFrontFace(hero);
                         setKeepFrontSeamFree(false);
                       }
                       setSelectedPhysicalSlot(null);
@@ -1642,10 +1956,7 @@ export const App: React.FC = () => {
                   <select
                     aria-label="Blowhole Placement"
                     value={blowholeFace}
-                    onChange={(e) => {
-                      setBlowholeFace(e.target.value as CubeFaceId);
-                      setSelectedPhysicalSlot(null);
-                    }}
+                    onChange={(e) => applyBlowholePlacement(e.target.value as CubeFaceId)}
                   >
                     {CUBE_FACE_IDS.map((f) => (
                       <option key={f} value={f}>
@@ -1724,10 +2035,33 @@ export const App: React.FC = () => {
                             }
                           />
                         </div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="Rotate this face photo 90° clockwise"
+                            onClick={handleRotateSelectedArt90}
+                          >
+                            <RotateCw size={10} />
+                            Photo 90°
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${faceTransforms[activeFace].flipH ? 'active-pill' : ''}`}
+                            title="Mirror this face photo horizontally"
+                            onClick={() =>
+                              setFaceTransforms((prev) => ({
+                                ...prev,
+                                [activeFace]: { ...prev[activeFace], flipH: !prev[activeFace].flipH },
+                              }))
+                            }
+                          >
+                            Flip H
+                          </button>
                           <button
                             type="button"
                             className={`btn btn-sm ${faceTransforms[activeFace].flipV ? 'active-pill' : ''}`}
+                            title="Mirror this face photo vertically"
                             onClick={() =>
                               setFaceTransforms((prev) => ({
                                 ...prev,
@@ -1737,6 +2071,26 @@ export const App: React.FC = () => {
                           >
                             Flip V
                           </button>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                          <label
+                            className="btn btn-sm"
+                            style={{ cursor: 'pointer' }}
+                            title={`Replace image for ${activeFace} face`}
+                          >
+                            <Upload size={11} />
+                            Replace
+                            <input
+                              type="file"
+                              accept="image/*"
+                              style={{ display: 'none' }}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) void handleFaceUpload(activeFace, f);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -2118,6 +2472,7 @@ export const App: React.FC = () => {
                         type="button"
                         className={`btn btn-sm ${viewportMode === 'compare' ? 'active-pill' : ''}`}
                         onClick={() => {
+                          if (guidedMapStep !== null) cancelGuidedMapping();
                           setViewportMode((m) => (m === 'compare' ? 'simulator' : 'compare'));
                           setShowViewOptionsPopover(false);
                         }}
@@ -2160,6 +2515,39 @@ export const App: React.FC = () => {
                 pointerEvents: viewportMode === 'sheet' ? 'none' : 'auto',
               }}
             >
+              {/* Guided 2-Step Picker Prompt HUD */}
+              {guidedMapStep !== null && (
+                <div className="guided-hud" data-testid="guided-map-hud" role="status">
+                  <span className="guided-hud-text">
+                    {guidedMapStep === 'blowhole'
+                      ? 'Step 1 of 2 · Click the face for the blowhole (hidden bottom)'
+                      : 'Step 2 of 2 · Click your main front face (stays seam-free)'}
+                  </span>
+                  {guidedMapStep === 'front' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid="btn-guided-back"
+                      onClick={() => {
+                        setGuidedMapStep('blowhole');
+                        setGuidedBlowholeFace(null);
+                        setHoveredGuidedTarget(null);
+                      }}
+                    >
+                      Back
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="btn-guided-cancel"
+                    onClick={cancelGuidedMapping}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
               {/* Calm Top-Left Hint or Side-by-Side Header Chips */}
               <div className="viewport-overlay-labels" style={{ right: 140 }}>
                 {viewportMode === 'compare' ? (
@@ -2185,7 +2573,7 @@ export const App: React.FC = () => {
                       </strong>
                     </span>
                   </>
-                ) : (
+                ) : guidedMapStep === null ? (
                   <span
                     className="viewport-chip"
                     data-testid="fold-caption"
@@ -2199,7 +2587,7 @@ export const App: React.FC = () => {
                       ? plainFoldCaptions[currentStageIndex]
                       : 'Drag to orbit · Drop any image here'}
                   </span>
-                )}
+                ) : null}
               </div>
 
               {viewportMode === 'compare' && activeSource?.mode === 'cube' && (
@@ -2291,7 +2679,7 @@ export const App: React.FC = () => {
                 referenceFaces={showDiffHeatmap ? alignedFacesForCompare : referenceFacesForCompare}
                 diffHeatmapFaces={diffHeatmapFaces}
                 options={{
-                  t: foldT,
+                  t: guidedMapStep ? 5 : foldT,
                   inflationMode,
                   explodeLayers,
                   showUvOverlay,
@@ -2305,12 +2693,36 @@ export const App: React.FC = () => {
                   selectedPhysicalSlot: highlightedPhysicalSlot,
                   showGrid: showGrid3D,
                   showSelectionHighlights: viewportMode === 'compare',
+                  guidedMode: guidedMapStep,
+                  guidedCandidateFaces: guidedMapStep === 'front' ? guidedCandidateSlots : null,
+                  guidedPreviewPlacements:
+                    guidedMapStep === 'front' ? guidedPreviewData.scenePlacements : null,
+                  guidedBlowholeSlot:
+                    guidedMapStep === 'blowhole'
+                      ? hoveredGuidedTarget
+                        ? targetToCurrentSlot[hoveredGuidedTarget]
+                        : null
+                      : guidedMapStep === 'front' && guidedBlowholeFace
+                        ? targetToCurrentSlot[guidedBlowholeFace]
+                        : null,
                 }}
                 interactions={{
                   onSelectTargetFace: handleSelectTargetFace,
                   onSelectPhysicalSlot: handleSelectPhysicalSlot,
                   onHoverTargetFace: setHoveredTargetFace,
-                  onHoverPhysicalSlot: setHoveredPhysicalSlot,
+                  onHoverPhysicalSlot: (slot) => {
+                    setHoveredPhysicalSlot(slot);
+                    if (guidedMapStep === 'blowhole') {
+                      setHoveredGuidedTarget(slot ? currentSlotToTarget[slot] : null);
+                    } else if (guidedMapStep === 'front') {
+                      if (!slot) {
+                        setHoveredGuidedTarget(null);
+                        return;
+                      }
+                      const target = currentSlotToTarget[slot];
+                      setHoveredGuidedTarget(guidedEligibleTargets?.has(target) ? target : null);
+                    }
+                  },
                 }}
                 onControllerReady={(ctrl) => {
                   viewerCtrlRef.current = ctrl;
@@ -2318,7 +2730,11 @@ export const App: React.FC = () => {
               />
 
               {/* Compact Neutral Floating Fold Dock */}
-              <div className="floating-fold-dock" data-testid="floating-fold-dock">
+              <div
+                className="floating-fold-dock"
+                data-testid="floating-fold-dock"
+                style={guidedMapStep ? { opacity: 0.4, pointerEvents: 'none' } : undefined}
+              >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <button
                     type="button"

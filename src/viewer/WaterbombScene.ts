@@ -14,6 +14,9 @@ import type { CubeTextureFaces } from '../baker/index.ts';
 
 export type ViewportMode = 'simulator' | 'compare' | 'sheet';
 
+export type GuidedMapMode = null | 'blowhole' | 'front';
+export type GuidedPreviewRole = 'blowhole' | 'clean' | 'pocket' | 'front';
+
 export interface SceneOptions {
   readonly t: number;
   readonly inflationMode: InflationMode;
@@ -29,6 +32,10 @@ export interface SceneOptions {
   readonly selectedPhysicalSlot?: CubeFaceId | null;
   readonly showGrid?: boolean;
   readonly showSelectionHighlights?: boolean;
+  readonly guidedMode?: GuidedMapMode;
+  readonly guidedCandidateFaces?: ReadonlySet<CubeFaceId> | null;
+  readonly guidedPreviewPlacements?: Partial<Record<CubeFaceId, GuidedPreviewRole>> | null;
+  readonly guidedBlowholeSlot?: CubeFaceId | null;
 }
 
 export interface SceneInteractionCallbacks {
@@ -102,10 +109,32 @@ interface HighlightVisual {
   fillMat: THREE.MeshBasicMaterial;
 }
 
+interface MainHighlightVisual extends HighlightVisual {
+  lines: THREE.LineSegments;
+  fill: THREE.Mesh;
+  diagGeo: THREE.BufferGeometry;
+  diagMat: THREE.LineBasicMaterial;
+  diagLines: THREE.LineSegments;
+  diagShadowGeo: THREE.BufferGeometry;
+  diagShadowMat: THREE.MeshBasicMaterial;
+  diagShadow: THREE.Mesh;
+  ringGeo: THREE.BufferGeometry;
+  ringMat: THREE.LineBasicMaterial;
+  ringLine: THREE.LineLoop;
+  ringFillGeo: THREE.BufferGeometry;
+  ringFillMat: THREE.MeshBasicMaterial;
+  ringFill: THREE.Mesh;
+}
+
 const HIGHLIGHT_BRACKET_RATIO = 0.9;
 const HIGHLIGHT_ARM_RATIO = 0.28;
 const HIGHLIGHT_GRID_SEGMENTS = 8;
 const HIGHLIGHT_ARM_SEGMENTS = 4;
+const HIGHLIGHT_DIAG_DASHES = 7;
+const HIGHLIGHT_DIAG_SUB = 2;
+const HIGHLIGHT_RING_SEGMENTS = 32;
+const HIGHLIGHT_RING_RATIO = 0.25;
+const HIGHLIGHT_DIAG_RATIO = 0.72;
 
 function buildIndexedQuadGridIndices(segments: number): number[] {
   const indices: number[] = [];
@@ -151,7 +180,7 @@ export class WaterbombViewerController {
   private readonly diffOverlayGroup: THREE.Group;
   private readonly diffMaterials: Record<CubeFaceId, THREE.MeshBasicMaterial>;
   private readonly refHighlights: Record<CubeFaceId, HighlightVisual>;
-  private readonly mainHighlights: Record<CubeFaceId, HighlightVisual>;
+  private readonly mainHighlights: Record<CubeFaceId, MainHighlightVisual>;
 
   private readonly gridHelper: THREE.GridHelper;
   private readonly floorVignetteMesh: THREE.Mesh;
@@ -277,6 +306,9 @@ export class WaterbombViewerController {
       side: THREE.BackSide,
       transparent: false,
       opacity: 1,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
     });
     this.edgeMat = new THREE.MeshStandardMaterial({
       color: 0xf0ece3,
@@ -339,7 +371,7 @@ export class WaterbombViewerController {
     this.diffOverlayGroup = new THREE.Group();
     this.diffMaterials = {} as Record<CubeFaceId, THREE.MeshBasicMaterial>;
     this.refHighlights = {} as Record<CubeFaceId, HighlightVisual>;
-    this.mainHighlights = {} as Record<CubeFaceId, HighlightVisual>;
+    this.mainHighlights = {} as Record<CubeFaceId, MainHighlightVisual>;
 
     const bracketHalf = CUBE_HALF_SIZE * HIGHLIGHT_BRACKET_RATIO;
     const arm = CUBE_HALF_SIZE * HIGHLIGHT_ARM_RATIO;
@@ -356,6 +388,17 @@ export class WaterbombViewerController {
     const quadGridIndices = buildIndexedQuadGridIndices(HIGHLIGHT_GRID_SEGMENTS);
     const fillVertCount = (HIGHLIGHT_GRID_SEGMENTS + 1) * (HIGHLIGHT_GRID_SEGMENTS + 1);
     const mainLineVertCount = 4 * 2 * HIGHLIGHT_ARM_SEGMENTS * 2;
+    const diagLineVertCount = HIGHLIGHT_DIAG_DASHES * HIGHLIGHT_DIAG_SUB * 2;
+    const diagShadowVertCount = HIGHLIGHT_DIAG_DASHES * HIGHLIGHT_DIAG_SUB * 4;
+    const diagShadowIndices: number[] = [];
+    for (let q = 0; q < HIGHLIGHT_DIAG_DASHES * HIGHLIGHT_DIAG_SUB; q++) {
+      const base = q * 4;
+      diagShadowIndices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const ringFillIndices: number[] = [];
+    for (let i = 0; i < HIGHLIGHT_RING_SEGMENTS; i++) {
+      ringFillIndices.push(0, i + 1, ((i + 1) % HIGHLIGHT_RING_SEGMENTS) + 1);
+    }
 
     for (const faceId of CUBE_FACE_IDS) {
       const mat = new THREE.MeshStandardMaterial({
@@ -403,7 +446,7 @@ export class WaterbombViewerController {
         return { group, lineGeo, fillGeo, lineMat, fillMat };
       };
 
-      const makeMainHighlight = (): HighlightVisual => {
+      const makeMainHighlight = (): MainHighlightVisual => {
         const group = new THREE.Group();
         const lineGeo = new THREE.BufferGeometry();
         lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(mainLineVertCount * 3), 3));
@@ -423,10 +466,82 @@ export class WaterbombViewerController {
         });
         const fill = new THREE.Mesh(fillGeo, fillMat);
         fill.renderOrder = 4;
-        group.add(lines, fill);
+
+        const diagShadowGeo = new THREE.BufferGeometry();
+        diagShadowGeo.setAttribute(
+          'position',
+          new THREE.BufferAttribute(new Float32Array(diagShadowVertCount * 3), 3),
+        );
+        diagShadowGeo.setIndex(diagShadowIndices);
+        const diagShadowMat = new THREE.MeshBasicMaterial({
+          color: 0x111112,
+          transparent: true,
+          opacity: 0.68,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const diagShadow = new THREE.Mesh(diagShadowGeo, diagShadowMat);
+        diagShadow.renderOrder = 5;
+        diagShadow.visible = false;
+
+        const diagGeo = new THREE.BufferGeometry();
+        diagGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(diagLineVertCount * 3), 3));
+        const diagMat = new THREE.LineBasicMaterial({ color: 0xd4846a, transparent: true, opacity: 0.96 });
+        const diagLines = new THREE.LineSegments(diagGeo, diagMat);
+        diagLines.renderOrder = 6;
+        diagLines.visible = false;
+
+        const ringFillGeo = new THREE.BufferGeometry();
+        ringFillGeo.setAttribute(
+          'position',
+          new THREE.BufferAttribute(new Float32Array((HIGHLIGHT_RING_SEGMENTS + 1) * 3), 3),
+        );
+        ringFillGeo.setIndex(ringFillIndices);
+        const ringFillMat = new THREE.MeshBasicMaterial({
+          color: 0x111112,
+          transparent: true,
+          opacity: 0.62,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const ringFill = new THREE.Mesh(ringFillGeo, ringFillMat);
+        ringFill.renderOrder = 6;
+        ringFill.visible = false;
+
+        const ringGeo = new THREE.BufferGeometry();
+        ringGeo.setAttribute(
+          'position',
+          new THREE.BufferAttribute(new Float32Array(HIGHLIGHT_RING_SEGMENTS * 3), 3),
+        );
+        const ringMat = new THREE.LineBasicMaterial({ color: 0xf2efe9, transparent: true, opacity: 0.96 });
+        const ringLine = new THREE.LineLoop(ringGeo, ringMat);
+        ringLine.renderOrder = 7;
+        ringLine.visible = false;
+
+        group.add(lines, fill, diagShadow, diagLines, ringFill, ringLine);
         this.orientObject3D(group, faceId, 0);
         group.visible = false;
-        return { group, lineGeo, fillGeo, lineMat, fillMat };
+        return {
+          group,
+          lineGeo,
+          fillGeo,
+          lineMat,
+          fillMat,
+          lines,
+          fill,
+          diagGeo,
+          diagMat,
+          diagLines,
+          diagShadowGeo,
+          diagShadowMat,
+          diagShadow,
+          ringGeo,
+          ringMat,
+          ringLine,
+          ringFillGeo,
+          ringFillMat,
+          ringFill,
+        };
       };
 
       const refH = makeRefHighlight();
@@ -531,7 +646,8 @@ export class WaterbombViewerController {
 
   public updateSceneOptions(opts: SceneOptions): void {
     this.currentOptions = opts;
-    const meshState = evaluateFoldMesh(opts.t, {
+    const effectiveT = opts.guidedMode ? 5 : opts.t;
+    const meshState = evaluateFoldMesh(effectiveT, {
       inflationMode: opts.inflationMode,
       explodeLayers: opts.explodeLayers,
     });
@@ -590,14 +706,18 @@ export class WaterbombViewerController {
     this.edgeMat.depthWrite = !opts.xrayMode;
     this.edgeMat.needsUpdate = true;
 
-    // Update crease wireframe lines from facet boundaries (subtle in Real Paper mode)
+    // Update crease wireframe lines from facet boundaries (subtle in Real Paper / Guided mode)
     this.creaseLines.geometry.setAttribute(
       'position',
       new THREE.BufferAttribute(meshState.boundaryLinePositions, 3),
     );
     (this.creaseLines.material as THREE.LineBasicMaterial).opacity =
-      opts.inflationMode === 'real_paper' ? 0.18 : 0.38;
-    this.creaseLines.visible = opts.showCreases;
+      opts.guidedMode && !opts.showCreases
+        ? 0.14
+        : opts.inflationMode === 'real_paper'
+          ? 0.18
+          : 0.38;
+    this.creaseLines.visible = opts.showCreases || Boolean(opts.guidedMode);
 
     this.seamLines.geometry.setAttribute(
       'position',
@@ -606,15 +726,15 @@ export class WaterbombViewerController {
     this.seamLines.visible = opts.showSeamMap;
 
     this.gridHelper.visible = Boolean(opts.showGrid);
-    this.diffOverlayGroup.visible = opts.showDiffHeatmap && opts.t >= 4.95;
+    this.diffOverlayGroup.visible = opts.showDiffHeatmap && effectiveT >= 4.95;
     if (opts.viewportMode !== 'compare' || opts.syncCameras) {
       this.controlsMain.enabled = true;
       this.controlsRef.enabled = false;
     }
-    this.updateMainHighlightGeometry(opts);
+    this.updateMainHighlightGeometry(opts, effectiveT);
     this.syncHighlightVisuals();
     if (this.keyLight) {
-      const bound = opts.t >= 3.5 ? 0.24 : 0.56;
+      const bound = effectiveT >= 3.5 ? 0.24 : 0.56;
       const sc = this.keyLight.shadow.camera;
       if (sc.right !== bound) {
         sc.left = -bound;
@@ -628,11 +748,13 @@ export class WaterbombViewerController {
     this.renderCurrentFrame();
   }
 
-  private updateMainHighlightGeometry(opts: SceneOptions): void {
+  private updateMainHighlightGeometry(opts: SceneOptions, effectiveT: number): void {
     const h = CUBE_HALF_SIZE;
     const bracketHalf = h * HIGHLIGHT_BRACKET_RATIO;
     const arm = h * HIGHLIGHT_ARM_RATIO;
-    const s5 = Math.max(0, Math.min(1, opts.t - 4));
+    const diagHalf = h * HIGHLIGHT_DIAG_RATIO;
+    const ringRadius = h * HIGHLIGHT_RING_RATIO;
+    const s5 = Math.max(0, Math.min(1, effectiveT - 4));
     const smoothS5 = s5 * s5 * (3 - 2 * s5);
     const sinB = Math.sin(s5 * Math.PI * 0.5);
     const isReal = opts.inflationMode === 'real_paper';
@@ -646,14 +768,14 @@ export class WaterbombViewerController {
       const isFrontOrBack = faceId === 'front' || faceId === 'back';
       const faceBaseDepth = isFrontOrBack ? h * sinB : h;
 
-      const evalSurfacePos = (u: number, v: number): [number, number, number] => {
+      const evalSurfacePos = (u: number, v: number, zExtra = 0): [number, number, number] => {
         const ax = Math.min(1, Math.abs(u) / h);
         const av = Math.min(1, Math.abs(v) / h);
         const puff = Math.cos(ax * Math.PI * 0.5) * Math.cos(av * Math.PI * 0.5);
         const flapLift = isReal && isFrontOrBack
           ? 0.0028 * smoothS5 * Math.cos(ax * Math.PI * 0.5)
           : 0;
-        const z = faceBaseDepth * cornerPull + bulgeAmp * puff + explodeOffset + flapLift + 0.0014;
+        const z = faceBaseDepth * cornerPull + bulgeAmp * puff + explodeOffset + flapLift + 0.0014 + zExtra;
         return [u * cornerPull, v * cornerPull, z];
       };
 
@@ -701,14 +823,101 @@ export class WaterbombViewerController {
         pushSeg(sx * bracketHalf, sy * bracketHalf, sx * bracketHalf, sy * (bracketHalf - arm));
       }
       lineAttr.needsUpdate = true;
+
+      // Dashed diagonal pocket cue + dark studio contrast ribbon hugging the surface
+      const diagAttr = mH.diagGeo.getAttribute('position') as THREE.BufferAttribute;
+      const diagArr = diagAttr.array as Float32Array;
+      const diagShadowAttr = mH.diagShadowGeo.getAttribute('position') as THREE.BufferAttribute;
+      const diagShadowArr = diagShadowAttr.array as Float32Array;
+      const shadowPerp = 0.0022;
+      let dCursor = 0;
+      let dsCursor = 0;
+      for (let d = 0; d < HIGHLIGHT_DIAG_DASHES; d++) {
+        const dashStart = d / HIGHLIGHT_DIAG_DASHES + 0.025;
+        const dashEnd = (d + 1) / HIGHLIGHT_DIAG_DASHES - 0.025;
+        for (let s = 0; s < HIGHLIGHT_DIAG_SUB; s++) {
+          const a0 = dashStart + ((dashEnd - dashStart) * s) / HIGHLIGHT_DIAG_SUB;
+          const a1 = dashStart + ((dashEnd - dashStart) * (s + 1)) / HIGHLIGHT_DIAG_SUB;
+          const u0 = -diagHalf + 2 * diagHalf * a0;
+          const v0 = -diagHalf + 2 * diagHalf * a0;
+          const u1 = -diagHalf + 2 * diagHalf * a1;
+          const v1 = -diagHalf + 2 * diagHalf * a1;
+          const [x0, y0, z0] = evalSurfacePos(u0, v0, 0.0014);
+          const [x1, y1, z1] = evalSurfacePos(u1, v1, 0.0014);
+          diagArr[dCursor++] = x0;
+          diagArr[dCursor++] = y0;
+          diagArr[dCursor++] = z0;
+          diagArr[dCursor++] = x1;
+          diagArr[dCursor++] = y1;
+          diagArr[dCursor++] = z1;
+
+          const [sx0a, sy0a, sz0a] = evalSurfacePos(u0 - shadowPerp, v0 + shadowPerp, 0.0011);
+          const [sx0b, sy0b, sz0b] = evalSurfacePos(u0 + shadowPerp, v0 - shadowPerp, 0.0011);
+          const [sx1b, sy1b, sz1b] = evalSurfacePos(u1 + shadowPerp, v1 - shadowPerp, 0.0011);
+          const [sx1a, sy1a, sz1a] = evalSurfacePos(u1 - shadowPerp, v1 + shadowPerp, 0.0011);
+          diagShadowArr[dsCursor++] = sx0a;
+          diagShadowArr[dsCursor++] = sy0a;
+          diagShadowArr[dsCursor++] = sz0a;
+          diagShadowArr[dsCursor++] = sx0b;
+          diagShadowArr[dsCursor++] = sy0b;
+          diagShadowArr[dsCursor++] = sz0b;
+          diagShadowArr[dsCursor++] = sx1b;
+          diagShadowArr[dsCursor++] = sy1b;
+          diagShadowArr[dsCursor++] = sz1b;
+          diagShadowArr[dsCursor++] = sx1a;
+          diagShadowArr[dsCursor++] = sy1a;
+          diagShadowArr[dsCursor++] = sz1a;
+        }
+      }
+      diagAttr.needsUpdate = true;
+      diagShadowAttr.needsUpdate = true;
+
+      // Centered circular blowhole ring & dark inner dot hugging the surface
+      const ringFillAttr = mH.ringFillGeo.getAttribute('position') as THREE.BufferAttribute;
+      const ringFillArr = ringFillAttr.array as Float32Array;
+      const [cx, cy, cz] = evalSurfacePos(0, 0, 0.0010);
+      ringFillArr[0] = cx;
+      ringFillArr[1] = cy;
+      ringFillArr[2] = cz;
+
+      const ringAttr = mH.ringGeo.getAttribute('position') as THREE.BufferAttribute;
+      const ringArr = ringAttr.array as Float32Array;
+      for (let i = 0; i < HIGHLIGHT_RING_SEGMENTS; i++) {
+        const ang = (i / HIGHLIGHT_RING_SEGMENTS) * Math.PI * 2;
+        const ru = Math.cos(ang) * ringRadius;
+        const rv = Math.sin(ang) * ringRadius;
+        const [fx, fy, fz] = evalSurfacePos(ru, rv, 0.0010);
+        const fIdx = (i + 1) * 3;
+        ringFillArr[fIdx] = fx;
+        ringFillArr[fIdx + 1] = fy;
+        ringFillArr[fIdx + 2] = fz;
+
+        const [rx, ry, rz] = evalSurfacePos(ru, rv, 0.0015);
+        const rIdx = i * 3;
+        ringArr[rIdx] = rx;
+        ringArr[rIdx + 1] = ry;
+        ringArr[rIdx + 2] = rz;
+      }
+      ringFillAttr.needsUpdate = true;
+      ringAttr.needsUpdate = true;
     }
   }
 
+  private isSlotEligibleInCurrentMode(slot: CubeFaceId): boolean {
+    if (this.currentOptions.guidedMode === 'front' && this.currentOptions.guidedCandidateFaces) {
+      return this.currentOptions.guidedCandidateFaces.has(slot);
+    }
+    return true;
+  }
+
   private syncHighlightVisuals(): void {
-    const isInflated = this.currentOptions.t >= 4.2;
+    const effectiveT = this.currentOptions.guidedMode ? 5 : this.currentOptions.t;
+    const isInflated = effectiveT >= 4.2;
     const isCompare = this.currentOptions.viewportMode === 'compare';
+    const guidedMode = this.currentOptions.guidedMode ?? null;
     const allowMainSelection = isCompare || this.currentOptions.showSelectionHighlights === true;
     const isSeamlessSlot = (slot: CubeFaceId) => slot === 'top' || slot === 'left' || slot === 'right';
+
     for (const faceId of CUBE_FACE_IDS) {
       const rH = this.refHighlights[faceId];
       const isRefSel = isCompare && this.currentOptions.selectedTargetFace === faceId;
@@ -727,12 +936,114 @@ export class WaterbombViewerController {
       }
 
       const mH = this.mainHighlights[faceId];
+      if (guidedMode === 'blowhole') {
+        const isBlowholePreview =
+          this.hoveredPhysicalSlot === faceId || this.currentOptions.guidedBlowholeSlot === faceId;
+        mH.group.visible = isBlowholePreview;
+        mH.lines.visible = isBlowholePreview;
+        mH.fill.visible = isBlowholePreview;
+        mH.diagLines.visible = false;
+        mH.diagShadow.visible = false;
+        mH.ringLine.visible = isBlowholePreview;
+        mH.ringFill.visible = isBlowholePreview;
+        if (isBlowholePreview) {
+          mH.lineMat.color.setHex(0xcbb07d);
+          mH.lineMat.opacity = 0.92;
+          mH.fillMat.color.setHex(0xcbb07d);
+          mH.fillMat.opacity = 0.07;
+        }
+        continue;
+      }
+
+      if (guidedMode === 'front') {
+        const candidates = this.currentOptions.guidedCandidateFaces;
+        const placements = this.currentOptions.guidedPreviewPlacements;
+        const blowholeSlot = this.currentOptions.guidedBlowholeSlot ?? null;
+        const isEligible = !candidates || candidates.has(faceId);
+        const role = placements?.[faceId] ?? (blowholeSlot === faceId ? 'blowhole' : undefined);
+        const isHov = isEligible && this.hoveredPhysicalSlot === faceId;
+
+        mH.group.visible = true;
+        if (role === 'blowhole') {
+          mH.lines.visible = true;
+          mH.fill.visible = true;
+          mH.diagLines.visible = false;
+          mH.diagShadow.visible = false;
+          mH.ringLine.visible = true;
+          mH.ringFill.visible = true;
+          mH.lineMat.color.setHex(0xcbb07d);
+          mH.lineMat.opacity = 0.68;
+          mH.fillMat.color.setHex(0x111112);
+          mH.fillMat.opacity = 0.28;
+        } else if (role === 'front') {
+          mH.lines.visible = true;
+          mH.fill.visible = true;
+          mH.diagLines.visible = false;
+          mH.diagShadow.visible = false;
+          mH.ringLine.visible = false;
+          mH.ringFill.visible = false;
+          mH.lineMat.color.setHex(0x6ba39e);
+          mH.lineMat.opacity = 0.98;
+          mH.fillMat.color.setHex(0x6ba39e);
+          mH.fillMat.opacity = 0.16;
+        } else if (role === 'clean') {
+          mH.lines.visible = true;
+          mH.fill.visible = true;
+          mH.diagLines.visible = false;
+          mH.diagShadow.visible = false;
+          mH.ringLine.visible = false;
+          mH.ringFill.visible = false;
+          mH.lineMat.color.setHex(0x6ba39e);
+          mH.lineMat.opacity = 0.84;
+          mH.fillMat.color.setHex(0x6ba39e);
+          mH.fillMat.opacity = 0.08;
+        } else if (role === 'pocket') {
+          mH.lines.visible = true;
+          mH.fill.visible = true;
+          mH.diagLines.visible = true;
+          mH.diagShadow.visible = true;
+          mH.ringLine.visible = false;
+          mH.ringFill.visible = false;
+          mH.lineMat.color.setHex(0xd4846a);
+          mH.lineMat.opacity = 0.88;
+          mH.fillMat.color.setHex(0xd4846a);
+          mH.fillMat.opacity = 0.08;
+        } else if (!isEligible) {
+          mH.lines.visible = false;
+          mH.fill.visible = true;
+          mH.diagLines.visible = false;
+          mH.diagShadow.visible = false;
+          mH.ringLine.visible = false;
+          mH.ringFill.visible = false;
+          mH.fillMat.color.setHex(0x111112);
+          mH.fillMat.opacity = 0.42;
+        } else {
+          mH.lines.visible = true;
+          mH.fill.visible = true;
+          mH.diagLines.visible = false;
+          mH.diagShadow.visible = false;
+          mH.ringLine.visible = false;
+          mH.ringFill.visible = false;
+          mH.lineMat.color.setHex(0x6ba39e);
+          mH.lineMat.opacity = isHov ? 0.9 : 0.34;
+          mH.fillMat.color.setHex(0x6ba39e);
+          mH.fillMat.opacity = isHov ? 0.08 : 0.02;
+        }
+        continue;
+      }
+
       const isMainSel =
         isInflated &&
         allowMainSelection &&
         this.currentOptions.selectedPhysicalSlot === faceId;
       const isMainHov = isInflated && this.hoveredPhysicalSlot === faceId;
       mH.group.visible = isMainSel || isMainHov;
+      mH.lines.visible = true;
+      mH.fill.visible = true;
+      mH.diagLines.visible = false;
+      mH.diagShadow.visible = false;
+      mH.ringLine.visible = false;
+      mH.ringFill.visible = false;
       if (isMainSel) {
         const col = isSeamlessSlot(faceId) ? 0x6ba39e : 0xcbb07d;
         mH.lineMat.color.setHex(col);
@@ -782,7 +1093,8 @@ export class WaterbombViewerController {
       return null;
     }
 
-    if (this.currentOptions.t < 4.2) return null;
+    const effectiveT = this.currentOptions.guidedMode ? 5 : this.currentOptions.t;
+    if (effectiveT < 4.2) return null;
     const paneX = isCompare ? lx - halfW : lx;
     const paneW = isCompare ? rect.width - halfW : rect.width;
     const ndc = new THREE.Vector2((paneX / Math.max(1, paneW)) * 2 - 1, -(ly / rect.height) * 2 + 1);
@@ -813,11 +1125,21 @@ export class WaterbombViewerController {
     }
     const picked = this.isPointerDown ? null : this.pickFaceAtClientPos(e.clientX, e.clientY);
     const nextTargetHover = picked?.pane === 'left' ? picked.faceId : null;
-    const nextSlotHover = picked?.pane === 'right' ? picked.faceId : null;
+    const nextSlotHover =
+      picked?.pane === 'right' && this.isSlotEligibleInCurrentMode(picked.faceId)
+        ? picked.faceId
+        : null;
+    const desiredCursor = !picked
+      ? 'grab'
+      : picked.pane === 'right' && !this.isSlotEligibleInCurrentMode(picked.faceId)
+        ? 'not-allowed'
+        : 'pointer';
+    if (this.renderer.domElement.style.cursor !== desiredCursor) {
+      this.renderer.domElement.style.cursor = desiredCursor;
+    }
     if (nextTargetHover !== this.hoveredTargetFace || nextSlotHover !== this.hoveredPhysicalSlot) {
       this.hoveredTargetFace = nextTargetHover;
       this.hoveredPhysicalSlot = nextSlotHover;
-      this.renderer.domElement.style.cursor = picked ? 'pointer' : 'grab';
       this.syncHighlightVisuals();
       this.needsRender = true;
       this.callbacks.onHoverTargetFace?.(nextTargetHover);
@@ -835,7 +1157,7 @@ export class WaterbombViewerController {
     if (!picked) return;
     if (picked.pane === 'left') {
       this.callbacks.onSelectTargetFace?.(picked.faceId);
-    } else {
+    } else if (this.isSlotEligibleInCurrentMode(picked.faceId)) {
       this.callbacks.onSelectPhysicalSlot?.(picked.faceId);
     }
   };
@@ -1042,8 +1364,16 @@ export class WaterbombViewerController {
       this.refHighlights[faceId].fillMat.dispose();
       this.mainHighlights[faceId].lineGeo.dispose();
       this.mainHighlights[faceId].fillGeo.dispose();
+      this.mainHighlights[faceId].diagGeo.dispose();
+      this.mainHighlights[faceId].diagShadowGeo.dispose();
+      this.mainHighlights[faceId].ringGeo.dispose();
+      this.mainHighlights[faceId].ringFillGeo.dispose();
       this.mainHighlights[faceId].lineMat.dispose();
       this.mainHighlights[faceId].fillMat.dispose();
+      this.mainHighlights[faceId].diagMat.dispose();
+      this.mainHighlights[faceId].diagShadowMat.dispose();
+      this.mainHighlights[faceId].ringMat.dispose();
+      this.mainHighlights[faceId].ringFillMat.dispose();
     }
     this.creaseLines.geometry.dispose();
     (this.creaseLines.material as THREE.Material).dispose();

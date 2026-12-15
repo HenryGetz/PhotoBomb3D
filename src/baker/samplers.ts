@@ -389,6 +389,61 @@ export function cycleOrientationForSlotTarget(
   return { blowholeFace: next.blowholeFace, poleRollDeg: next.poleRollDeg };
 }
 
+const OPPOSITE_FACE: Record<CubeFaceId, CubeFaceId> = {
+  top: 'bottom',
+  bottom: 'top',
+  front: 'back',
+  back: 'front',
+  left: 'right',
+  right: 'left',
+};
+
+/** Returns the opposite face on the 3D cube. */
+export function getOppositeFace(face: CubeFaceId): CubeFaceId {
+  return OPPOSITE_FACE[face];
+}
+
+/** Returns true when two cube faces share an edge (neither identical nor opposite). */
+export function isAdjacentFace(a: CubeFaceId, b: CubeFaceId): boolean {
+  return a !== b && OPPOSITE_FACE[a] !== b;
+}
+
+/**
+ * Finds the rigid SO(3) orientation putting `blowholeFace` at the blowhole pole (-Y)
+ * and an adjacent `frontTargetFace` on the seam-free Right wall (+X).
+ * Falls back to `findOrientationForSlotTarget(frontTargetFace, 'right')` if non-adjacent.
+ */
+export function findOrientationForBlowholeAndFront(
+  blowholeFace: CubeFaceId,
+  frontTargetFace: CubeFaceId,
+): { blowholeFace: CubeFaceId; poleRollDeg: PoleRollDeg } {
+  if (!isAdjacentFace(blowholeFace, frontTargetFace)) {
+    return findOrientationForSlotTarget(frontTargetFace, 'right');
+  }
+  const frontNormal = CUBE_FACE_FRAMES[frontTargetFace].normal;
+  for (const r of ALL_POLE_ROLLS) {
+    if (sameVec3(rotatePointForOrientation({ x: 1, y: 0, z: 0 }, blowholeFace, r), frontNormal)) {
+      return { blowholeFace, poleRollDeg: r };
+    }
+  }
+  return findOrientationForSlotTarget(frontTargetFace, 'right');
+}
+
+/**
+ * Checks whether the current rigid cube orientation places `frontTargetFace`
+ * on a seamless physical slot (Top +Y, Side Wall L -X, or Side Wall R +X).
+ */
+export function syncKeepFrontSeamFree(
+  blowholeFace: CubeFaceId,
+  poleRollDeg: PoleRollDeg,
+  frontTargetFace: CubeFaceId = 'front',
+): boolean {
+  const slot = describePaperPlacement(blowholeFace, poleRollDeg).find(
+    (s) => s.targetFace === frontTargetFace,
+  );
+  return slot?.seamType === 'seamless';
+}
+
 /** Projects a 3D point on the inflated cube [-h, +h]^3 onto the target texture */
 export function sampleTargetTextureAt3D(
   pWorld: Vec3,
