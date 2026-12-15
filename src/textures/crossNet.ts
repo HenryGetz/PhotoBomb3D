@@ -1,5 +1,5 @@
 import type { CubeFaceId, RgbaBuffer } from '../origami/index.ts';
-import { sampleRgbaBicubic, type CubeTextureFaces } from '../baker/index.ts';
+import { sampleRgbaBicubic, sampleRgbaNearest, type CubeTextureFaces, type SamplingMode } from '../baker/index.ts';
 
 export type CrossNetLayout = '4x3' | '3x4';
 
@@ -111,6 +111,7 @@ export function applyFaceTransform(
   src: RgbaBuffer,
   opts: FaceTransformOptions,
   targetSize?: number,
+  samplingMode: SamplingMode = 'smooth',
 ): RgbaBuffer {
   const size = targetSize ?? Math.max(src.width, src.height);
   if (
@@ -155,7 +156,10 @@ export function applyFaceTransform(
         ry = -px;
       }
 
-      const [cr, cg, cb, ca] = sampleRgbaBicubic(src, rx + 0.5, ry + 0.5, false);
+      const [cr, cg, cb, ca] =
+        samplingMode === 'pixel'
+          ? sampleRgbaNearest(src, rx + 0.5, ry + 0.5, false)
+          : sampleRgbaBicubic(src, rx + 0.5, ry + 0.5, false);
       const idx = (r * size + c) * 4;
       out[idx] = cr;
       out[idx + 1] = cg;

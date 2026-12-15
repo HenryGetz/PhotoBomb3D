@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Download,
   FileText,
   Image as ImageIcon,
@@ -35,7 +37,6 @@ import {
   findOrientationForSlotTarget,
   generateCalibrationCubeFaces,
   generateGraticuleGlobePanorama,
-  generateProceduralGrassCubeFaces,
   isAdjacentFace,
   sampleTargetTextureAt3D,
   stepCubeOrientation,
@@ -47,9 +48,21 @@ import {
   type PhysicalSlotAssignment,
   type PoleRollDeg,
   type RoundTripVerificationReport,
+  type SamplingMode,
   type TargetTextureSource,
 } from './baker/index.ts';
 import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.ts';
+import {
+  BUILTIN_PRESETS,
+  generateClassicD6DieFaces,
+  generateMarioQuestionBlockFaces,
+  generateProceduralCraftingTableFaces,
+  generateProceduralGrassCubeFaces,
+  getBuiltinPresetMeta,
+  loadMinecraftBlockFaces,
+  type MinecraftVersion,
+  type PresetId,
+} from './presets/index.ts';
 import {
   DEFAULT_FACE_TRANSFORM,
   applyFaceTransform,
@@ -60,12 +73,18 @@ import {
 import {
   buildVectorCreaseSvg,
   computePrintLayout,
+  downscaleRgbaIfNeeded,
   encodeRgbaToPngBytes,
+  encodeRgbaToRasterBlob,
+  exportOrShareBlob,
   generateWaterbombPdf,
+  getMaxClientTextureDim,
+  resolveStaticAssetUrl,
   type CreaseGuideStyle,
   type PaperFormat,
 } from './export/index.ts';
 import {
+  FlatSheetDiagnosticsPanel,
   SheetInspector2D,
   WaterbombViewport,
   type GuidedPreviewRole,
@@ -74,15 +93,11 @@ import {
 } from './viewer/index.ts';
 import { MiniCubeNet } from './components/MiniCubeNet.tsx';
 import { CrossNetPreview, FaceThumbnail } from './components/TexturePreviews.tsx';
+import { MinecraftBrowserModal } from './components/MinecraftBrowserModal.tsx';
 
 type InputTab = 'presets' | 'cross' | 'faces' | 'equirectangular';
-type PresetId =
-  | 'calibration'
-  | 'dayton_dodge'
-  | 'grass_procedural'
-  | 'graticule_globe'
-  | 'ref_luhman16b'
-  | 'ref_minerboxes';
+type MobileSheetTab = 'artwork' | 'mapping' | 'print';
+type MobileSheetSnap = 'collapsed' | 'half' | 'expanded';
 
 async function loadImageElementToRgba(url: string): Promise<RgbaBuffer> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -95,30 +110,30 @@ async function loadImageElementToRgba(url: string): Promise<RgbaBuffer> {
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;
   canvas.height = img.naturalHeight;
-  const ctx = canvas.getContext('2d')!;
-  ctx.drawImage(img, 0, 0);
-  const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return { width: canvas.width, height: canvas.height, data: id.data };
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Unable to acquire 2D canvas context');
+    ctx.drawImage(img, 0, 0);
+    const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    return {
+      width: canvas.width,
+      height: canvas.height,
+      data: new Uint8ClampedArray(id.data),
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 async function fileToRgba(file: File): Promise<RgbaBuffer> {
   const url = URL.createObjectURL(file);
   try {
-    return await loadImageElementToRgba(url);
+    const raw = await loadImageElementToRgba(url);
+    return downscaleRgbaIfNeeded(raw, getMaxClientTextureDim(), 'smooth');
   } finally {
     URL.revokeObjectURL(url);
   }
-}
-
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 function buildDiffHeatmapFaces(
@@ -154,7 +169,7 @@ function buildDiffHeatmapFaces(
 export const App: React.FC = () => {
   // Texture input state
   const [inputTab, setInputTab] = useState<InputTab>('presets');
-  const [activePreset, setActivePreset] = useState<PresetId>('calibration');
+  const [activePreset, setActivePreset] = useState<PresetId>('minecraft_crafting_table');
   const [blowholeFace, setBlowholeFace] = useState<CubeFaceId>(
     () => findOrientationForSlotTarget('front', 'right').blowholeFace,
   );
@@ -164,9 +179,20 @@ export const App: React.FC = () => {
   const [frontFace, setFrontFace] = useState<CubeFaceId>('front');
   const [keepFrontSeamFree, setKeepFrontSeamFree] = useState(true);
 
+  // Minecraft browser & sampling state
+  const [showMinecraftModal, setShowMinecraftModal] = useState(false);
+  const [minecraftVersion, setMinecraftVersion] = useState<MinecraftVersion>('1.21.4');
+  const [activeMinecraftBlock, setActiveMinecraftBlock] = useState<{
+    id: string;
+    name: string;
+    version: MinecraftVersion;
+  } | null>(null);
+  const [samplingModeOverride, setSamplingModeOverride] = useState<SamplingMode | null>(null);
+  const [cdnRefreshTick, setCdnRefreshTick] = useState(0);
+
   // 6 individual faces + per-face transforms
   const [rawFaces, setRawFaces] = useState<CubeTextureFaces>(() =>
-    generateCalibrationCubeFaces(256),
+    generateProceduralCraftingTableFaces(256),
   );
   const [faceTransforms, setFaceTransforms] = useState<Record<CubeFaceId, FaceTransformOptions>>({
     top: { ...DEFAULT_FACE_TRANSFORM },
@@ -224,6 +250,8 @@ export const App: React.FC = () => {
 
   // Progressive-disclosure popovers, drawers & drag-drop states
   const [showDiagnosticsPopover, setShowDiagnosticsPopover] = useState(false);
+  const [showDiagnosticsSheetKey, setShowDiagnosticsSheetKey] = useState(false);
+  const [showSheetInspectPanel, setShowSheetInspectPanel] = useState(false);
   const [showViewOptionsPopover, setShowViewOptionsPopover] = useState(false);
   const [showArtworkTuneDrawer, setShowArtworkTuneDrawer] = useState(false);
   const [showFaceMappingDetails, setShowFaceMappingDetails] = useState(false);
@@ -232,6 +260,19 @@ export const App: React.FC = () => {
   const [isDraggingDropzone, setIsDraggingDropzone] = useState(false);
   const [isDraggingViewport, setIsDraggingViewport] = useState(false);
   const [uploadedLabel, setUploadedLabel] = useState<string | null>(null);
+
+  // Responsive mobile studio layout & collapsible bottom sheet state
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : typeof window !== 'undefined'
+        ? window.innerWidth < 768
+        : false,
+  );
+  const [mobileSheetTab, setMobileSheetTab] = useState<MobileSheetTab>('artwork');
+  const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>('half');
+  const sheetDragStartYRef = useRef<number | null>(null);
+  const ignoreSheetHandleClickRef = useRef(false);
 
   // Bake & Print Configuration
   const [paperFormat, setPaperFormat] = useState<PaperFormat>('letter');
@@ -264,6 +305,41 @@ export const App: React.FC = () => {
   const viewerCtrlRef = useRef<WaterbombViewerController | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const bakeReqIdRef = useRef(0);
+  const cdnUpgradeSeqRef = useRef(0);
+  const presetLoadSeqRef = useRef(0);
+  const latestCdnGuardRef = useRef({
+    inputTab,
+    activePreset,
+    activeMinecraftBlock,
+    directSheetOverride,
+  });
+  latestCdnGuardRef.current = {
+    inputTab,
+    activePreset,
+    activeMinecraftBlock,
+    directSheetOverride,
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = () => setIsMobileViewport(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const previewBakeResolution = isMobileViewport ? 512 : 768;
+
+  const autoSamplingMode = useMemo<SamplingMode>(() => {
+    if (activeMinecraftBlock) return 'pixel';
+    if (inputTab === 'presets') {
+      return getBuiltinPresetMeta(activePreset).samplingMode;
+    }
+    return 'smooth';
+  }, [activeMinecraftBlock, inputTab, activePreset]);
+
+  const effectiveSamplingMode: SamplingMode = samplingModeOverride ?? autoSamplingMode;
 
   const printLayout = useMemo(
     () => computePrintLayout(paperFormat, marginMm, includeFooterInstructions),
@@ -294,7 +370,12 @@ export const App: React.FC = () => {
 
     const transformed = {} as CubeTextureFaces;
     for (const f of CUBE_FACE_IDS) {
-      transformed[f] = applyFaceTransform(baseFaces[f], faceTransforms[f], 256);
+      transformed[f] = applyFaceTransform(
+        baseFaces[f],
+        faceTransforms[f],
+        256,
+        effectiveSamplingMode,
+      );
     }
     return transformed;
   }, [
@@ -309,6 +390,7 @@ export const App: React.FC = () => {
     crossScale,
     rawFaces,
     faceTransforms,
+    effectiveSamplingMode,
   ]);
 
   // Build active TargetTextureSource from current input mode
@@ -320,11 +402,22 @@ export const App: React.FC = () => {
       (inputTab === 'presets' && activePreset === 'graticule_globe')
     ) {
       if (!panoRaw) return null;
-      return { mode: 'equirectangular', panorama: panoRaw, rotation: panoRot };
+      return {
+        mode: 'equirectangular',
+        panorama: panoRaw,
+        rotation: panoRot,
+        samplingMode: effectiveSamplingMode,
+      };
     }
 
     if (!transformedFacesForNet) return null;
-    return { mode: 'cube', faces: transformedFacesForNet, blowholeFace, poleRollDeg };
+    return {
+      mode: 'cube',
+      faces: transformedFacesForNet,
+      blowholeFace,
+      poleRollDeg,
+      samplingMode: effectiveSamplingMode,
+    };
   }, [
     directSheetOverride,
     inputTab,
@@ -334,6 +427,7 @@ export const App: React.FC = () => {
     transformedFacesForNet,
     blowholeFace,
     poleRollDeg,
+    effectiveSamplingMode,
   ]);
 
   const slotAssignments = useMemo(() => {
@@ -376,30 +470,73 @@ export const App: React.FC = () => {
 
   const selectPreset = useCallback(
     async (preset: PresetId) => {
+      const seq = ++presetLoadSeqRef.current;
+      cdnUpgradeSeqRef.current++;
       setUploadedLabel(null);
       clearGuidedState();
-      if (preset === 'calibration') {
+
+      if (preset === 'minecraft_crafting_table') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(null);
-        setRawFaces(generateCalibrationCubeFaces(256));
+        setRawFaces(generateProceduralCraftingTableFaces(256));
         resetFaceTransforms();
         applySeamlessFrontOrientation();
-      } else if (preset === 'grass_procedural') {
+        setCdnRefreshTick((t) => t + 1);
+      } else if (preset === 'mario_question_block') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateMarioQuestionBlockFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'minecraft_grass_block') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(null);
         setRawFaces(generateProceduralGrassCubeFaces(256));
         resetFaceTransforms();
         applySeamlessFrontOrientation();
+        setCdnRefreshTick((t) => t + 1);
+      } else if (preset === 'classic_d6_die') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateClassicD6DieFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'calibration') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateCalibrationCubeFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
       } else if (preset === 'graticule_globe') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(null);
         setPanoRaw(generateGraticuleGlobePanorama(1024, 512));
         setPanoRot({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
       } else if (preset === 'dayton_dodge') {
-        const buf = await loadImageElementToRgba('/presets/dayton-dodge-cube.jpg');
+        const buf = await loadImageElementToRgba(
+          resolveStaticAssetUrl('presets/dayton-dodge-cube.jpg'),
+        );
+        if (seq !== presetLoadSeqRef.current) return;
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(null);
@@ -408,12 +545,22 @@ export const App: React.FC = () => {
         resetFaceTransforms();
         applySeamlessFrontOrientation();
       } else if (preset === 'ref_luhman16b') {
-        const sheet = await loadImageElementToRgba('/references/luhman16b_1024.png');
+        const sheet = await loadImageElementToRgba(
+          resolveStaticAssetUrl('references/luhman16b_1024.png'),
+        );
+        if (seq !== presetLoadSeqRef.current) return;
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(sheet);
       } else if (preset === 'ref_minerboxes') {
-        const sheet = await loadImageElementToRgba('/references/minerboxes_1024.png');
+        const sheet = await loadImageElementToRgba(
+          resolveStaticAssetUrl('references/minerboxes_1024.png'),
+        );
+        if (seq !== presetLoadSeqRef.current) return;
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(sheet);
@@ -421,6 +568,49 @@ export const App: React.FC = () => {
     },
     [applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms],
   );
+
+  // Guarded live CDN upgrade for instant Minecraft procedural presets (silently keeps procedural offline/404)
+  useEffect(() => {
+    if (
+      inputTab !== 'presets' ||
+      activeMinecraftBlock !== null ||
+      (activePreset !== 'minecraft_crafting_table' && activePreset !== 'minecraft_grass_block')
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const seq = ++cdnUpgradeSeqRef.current;
+    const targetPreset = activePreset;
+    const blockId =
+      targetPreset === 'minecraft_crafting_table'
+        ? 'crafting_table'
+        : minecraftVersion === '1.21.4'
+          ? 'grass_block'
+          : 'grass_normal';
+
+    loadMinecraftBlockFaces(blockId, minecraftVersion, 256)
+      .then((faces) => {
+        if (cancelled || seq !== cdnUpgradeSeqRef.current) return;
+        const cur = latestCdnGuardRef.current;
+        if (
+          cur.inputTab !== 'presets' ||
+          cur.activePreset !== targetPreset ||
+          cur.activeMinecraftBlock !== null ||
+          cur.directSheetOverride !== null
+        ) {
+          return;
+        }
+        setRawFaces(faces);
+      })
+      .catch(() => {
+        // Silently retain instant procedural pixel art when offline or CDN unreachable
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [inputTab, activePreset, activeMinecraftBlock, minecraftVersion, cdnRefreshTick]);
 
   // Run Web Worker bake whenever activeSource or bake settings change
   useEffect(() => {
@@ -482,6 +672,7 @@ export const App: React.FC = () => {
           faces: activeSource.faces,
           blowholeFace: 'bottom',
           poleRollDeg: 0,
+          samplingMode: activeSource.samplingMode,
         };
         for (const face of CUBE_FACE_IDS) {
           const data = new Uint8ClampedArray(128 * 128 * 4);
@@ -524,7 +715,7 @@ export const App: React.FC = () => {
         id: reqId,
         source: activeSource,
         options: {
-          resolution: 768,
+          resolution: previewBakeResolution,
           sheetSizeMm: printLayout.sheetMm,
           bleedMm,
           supersample: previewSupersample,
@@ -533,7 +724,7 @@ export const App: React.FC = () => {
       w.postMessage(req);
     } else {
       const res = bakeWaterbombSheet(activeSource, {
-        resolution: 768,
+        resolution: previewBakeResolution,
         sheetSizeMm: printLayout.sheetMm,
         bleedMm,
         supersample: previewSupersample,
@@ -543,6 +734,7 @@ export const App: React.FC = () => {
   }, [
     activeSource,
     directSheetOverride,
+    previewBakeResolution,
     printLayout.sheetMm,
     bleedMm,
     previewSupersample,
@@ -664,6 +856,7 @@ export const App: React.FC = () => {
       setSyncCompareCameras,
       setSelectedTargetFace,
       setSelectedPhysicalSlot,
+      openMinecraftModal: () => setShowMinecraftModal(true),
       captureWebGLFaces: (faceSize = 128) => {
         if (!viewerCtrlRef.current) throw new Error('Viewer controller not ready');
         return viewerCtrlRef.current.captureOrthographicFacesWebGL(faceSize);
@@ -686,6 +879,9 @@ export const App: React.FC = () => {
         syncCompareCameras,
         guidedMapStep,
         guidedBlowholeFace,
+        activePreset,
+        activeMinecraftBlock,
+        samplingMode: effectiveSamplingMode,
       }),
     };
     (window as unknown as Record<string, unknown>).__waterbombTestHooks = api;
@@ -708,6 +904,9 @@ export const App: React.FC = () => {
     syncCompareCameras,
     guidedMapStep,
     guidedBlowholeFace,
+    activePreset,
+    activeMinecraftBlock,
+    effectiveSamplingMode,
     startGuidedMapping,
     cancelGuidedMapping,
   ]);
@@ -1039,7 +1238,10 @@ export const App: React.FC = () => {
             ).sheet
           : await bakeAtExportResolution(targetPx);
 
-        const pngBytes = await encodeRgbaToPngBytes(sheet);
+        const pngBytes = await encodeRgbaToPngBytes(
+          sheet,
+          overrideSource ? 'smooth' : effectiveSamplingMode,
+        );
         const { pdfBytes } = await generateWaterbombPdf(pngBytes, {
           paper: paperFormat,
           dpi,
@@ -1048,11 +1250,14 @@ export const App: React.FC = () => {
           creaseOpacity,
           includeDuplexBackGuide,
           includeFooterInstructions,
-          title: overrideTitle,
+          title:
+            overrideTitle ??
+            (activeMinecraftBlock ? `PhotoBomb3D — ${activeMinecraftBlock.name}` : undefined),
         });
-        downloadBlob(
+        await exportOrShareBlob(
           new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
           filename ?? `photobomb3d-${paperFormat}-${dpi}dpi.pdf`,
+          overrideTitle ?? 'PhotoBomb3D Print Sheet',
         );
       } finally {
         setIsExporting(false);
@@ -1065,6 +1270,8 @@ export const App: React.FC = () => {
       bleedMm,
       bakeInBackgroundWorker,
       bakeAtExportResolution,
+      effectiveSamplingMode,
+      activeMinecraftBlock,
       paperFormat,
       marginMm,
       creaseStyle,
@@ -1077,7 +1284,7 @@ export const App: React.FC = () => {
   const handlePrintCalibrationCube = useCallback(() => {
     const calFaces = generateCalibrationCubeFaces(256);
     void handleExportPdf(
-      { mode: 'cube', faces: calFaces, blowholeFace: 'bottom' },
+      { mode: 'cube', faces: calFaces, blowholeFace: 'bottom', samplingMode: 'smooth' },
       'PhotoBomb3D Physical Calibration Cube — Reference Verification Sheet',
       `photobomb3d-calibration-cube-${paperFormat}.pdf`,
     );
@@ -1089,37 +1296,38 @@ export const App: React.FC = () => {
       try {
         const targetPx = Math.min(4096, Math.round(printLayout.sheetIn * dpi));
         const sheet = await bakeAtExportResolution(targetPx);
-        const canvas = document.createElement('canvas');
-        canvas.width = sheet.width;
-        canvas.height = sheet.height;
-        const ctx = canvas.getContext('2d')!;
-        ctx.putImageData(
-          new ImageData(new Uint8ClampedArray(sheet.data), sheet.width, sheet.height),
-          0,
-          0,
-        );
-        const blob = await new Promise<Blob>((resolve) =>
-          canvas.toBlob((b) => resolve(b!), mime, 0.96),
-        );
+        const blob = await encodeRgbaToRasterBlob(sheet, mime, 0.96, effectiveSamplingMode);
         const ext = mime === 'image/png' ? 'png' : 'jpg';
-        downloadBlob(blob, `photobomb3d-${sheet.width}px.${ext}`);
+        await exportOrShareBlob(
+          blob,
+          `photobomb3d-${sheet.width}px.${ext}`,
+          'PhotoBomb3D Print Sheet',
+        );
       } finally {
         setIsExporting(false);
       }
     },
-    [printLayout.sheetIn, dpi, bakeAtExportResolution],
+    [printLayout.sheetIn, dpi, bakeAtExportResolution, effectiveSamplingMode],
   );
 
-  const handleExportSvg = useCallback(() => {
+  const handleExportSvg = useCallback(async () => {
     const svg = buildVectorCreaseSvg(1000, {
       style: creaseStyle === 'none' ? 'full' : creaseStyle,
       opacity: creaseOpacity,
     });
-    downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), 'photobomb3d-creases.svg');
+    await exportOrShareBlob(
+      new Blob([svg], { type: 'image/svg+xml' }),
+      'photobomb3d-creases.svg',
+      'PhotoBomb3D Crease Pattern',
+    );
   }, [creaseStyle, creaseOpacity]);
 
   const handleFaceUpload = async (face: CubeFaceId, file: File) => {
     const buf = await fileToRgba(file);
+    cdnUpgradeSeqRef.current++;
+    presetLoadSeqRef.current++;
+    setActiveMinecraftBlock(null);
+    setSamplingModeOverride(null);
     setDirectSheetOverride(null);
     if (inputTab === 'cross' && crossNetRaw) {
       const extracted = extractCrossNetFaces(crossNetRaw, {
@@ -1143,6 +1351,9 @@ export const App: React.FC = () => {
     );
     if (files.length === 0) return;
 
+    cdnUpgradeSeqRef.current++;
+    presetLoadSeqRef.current++;
+
     if (files.length >= 6) {
       clearGuidedState();
       const decoded = await Promise.all(
@@ -1165,6 +1376,8 @@ export const App: React.FC = () => {
           nextFaces[id] = unmatched.shift()!;
         }
       }
+      setActiveMinecraftBlock(null);
+      setSamplingModeOverride(null);
       setDirectSheetOverride(null);
       setRawFaces(nextFaces);
       resetFaceTransforms();
@@ -1177,6 +1390,8 @@ export const App: React.FC = () => {
     const file = files[0]!;
     clearGuidedState();
     const buf = await fileToRgba(file);
+    setActiveMinecraftBlock(null);
+    setSamplingModeOverride(null);
     setDirectSheetOverride(null);
     resetFaceTransforms();
     setUploadedLabel(file.name);
@@ -1190,6 +1405,17 @@ export const App: React.FC = () => {
       setInputTab('cross');
     }
   }, [rawFaces, applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms]);
+
+  const cycleMobileSheetSnap = useCallback(() => {
+    setMobileSheetSnap((cur) =>
+      cur === 'collapsed' ? 'half' : cur === 'half' ? 'expanded' : 'collapsed',
+    );
+  }, []);
+
+  const handleMobileTabClick = useCallback((tab: MobileSheetTab) => {
+    setMobileSheetTab(tab);
+    setMobileSheetSnap((cur) => (cur === 'collapsed' ? 'half' : cur));
+  }, []);
 
   const currentStageIndex = FOLD_STAGES.reduce(
     (bestIdx, s, idx) => (Math.abs(s.t - foldT) < Math.abs(FOLD_STAGES[bestIdx]!.t - foldT) ? idx : bestIdx),
@@ -1236,7 +1462,8 @@ export const App: React.FC = () => {
               className={`segmented-btn ${viewportMode !== 'sheet' ? 'active' : ''}`}
               onClick={() => setViewportMode('simulator')}
             >
-              3D Cube
+              <span className="label-desktop">3D Cube</span>
+              <span className="label-mobile">3D</span>
             </button>
             <button
               type="button"
@@ -1246,7 +1473,8 @@ export const App: React.FC = () => {
                 setViewportMode('sheet');
               }}
             >
-              Print Sheet (2D)
+              <span className="label-desktop">Print Sheet (2D)</span>
+              <span className="label-mobile">2D</span>
             </button>
           </div>
         </div>
@@ -1261,18 +1489,19 @@ export const App: React.FC = () => {
                 setShowDiagnosticsPopover((v) => !v);
               }}
               aria-expanded={showDiagnosticsPopover}
+              aria-label="Diagnostics"
               data-testid="btn-diagnostics-menu"
               title="Diagnostics, Side-by-Side Compare, and Calibration Sheet"
             >
               <MoreHorizontal size={14} />
-              <span>Diagnostics</span>
+              <span className="label-desktop">Diagnostics</span>
             </button>
 
             {showDiagnosticsPopover && (
               <div
                 className="popover-panel"
                 data-testid="diagnostics-popover"
-                style={{ maxHeight: 'calc(100vh - 70px)', overflowY: 'auto' }}
+                style={{ maxHeight: 'calc(100dvh - 70px)', overflowY: 'auto' }}
               >
                 <div className="section-title">Verification Telemetry</div>
                 <span className="badge badge-ok" data-testid="audit-badge">
@@ -1321,7 +1550,36 @@ export const App: React.FC = () => {
                     <Printer size={13} />
                     Print Calibration Cube
                   </button>
+                  <label className="field-row" style={{ cursor: 'pointer', paddingTop: 2 }}>
+                    <span className="field-label" style={{ color: 'var(--text)' }}>
+                      Inspect 2D Sheet UV Regions
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={showSheetInspectPanel}
+                      data-testid="toggle-sheet-inspect"
+                      onChange={(e) => setShowSheetInspectPanel(e.target.checked)}
+                    />
+                  </label>
                 </div>
+
+                <button
+                  type="button"
+                  className="disclosure-btn"
+                  onClick={() => setShowDiagnosticsSheetKey((v) => !v)}
+                  aria-expanded={showDiagnosticsSheetKey}
+                  data-testid="btn-diagnostics-sheet-inspector"
+                >
+                  <span>Flat-Sheet UV &amp; Slot Key</span>
+                  {showDiagnosticsSheetKey ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                </button>
+
+                {showDiagnosticsSheetKey && (
+                  <FlatSheetDiagnosticsPanel
+                    sheetLabel={`${printLayout.sheetIn.toFixed(2)} in × ${printLayout.sheetIn.toFixed(2)} in (${printLayout.sheetMm.toFixed(1)} mm) · Cube ${printLayout.cubeEdgeMm.toFixed(1)} mm`}
+                    slotAssignments={slotAssignments}
+                  />
+                )}
 
                 {activeSource?.mode === 'cube' && (
                   <>
@@ -1481,16 +1739,118 @@ export const App: React.FC = () => {
             data-testid="btn-export-pdf"
           >
             <Download size={13} />
-            {isExporting ? 'Exporting…' : 'Print / Export PDF'}
+            <span className="label-desktop">{isExporting ? 'Exporting…' : 'Print / Export PDF'}</span>
+            <span className="label-mobile">{isExporting ? '…' : 'Print'}</span>
           </button>
         </div>
       </header>
 
       <div className="workspace">
-        {/* Guided 3-Step Left Sidebar */}
-        <aside className="sidebar" data-testid="guided-sidebar">
+        {/* Guided 3-Step Left Sidebar (Desktop) / Collapsible Studio Bottom Sheet (Mobile < 768px) */}
+        <aside
+          className="sidebar"
+          data-testid="guided-sidebar"
+          data-mobile-tab={mobileSheetTab}
+          data-mobile-snap={mobileSheetSnap}
+        >
+          {/* Mobile-only Grabber Handle + 3-Tab Studio Sheet Chrome */}
+          <div className="mobile-sheet-chrome">
+            <button
+              type="button"
+              className="mobile-sheet-handle"
+              data-testid="mobile-sheet-handle"
+              aria-label={
+                mobileSheetSnap === 'expanded'
+                  ? 'Collapse controls sheet'
+                  : 'Expand controls sheet'
+              }
+              onPointerDown={(e) => {
+                sheetDragStartYRef.current = e.clientY;
+                ignoreSheetHandleClickRef.current = false;
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Pointer capture optional in synthetic/test environments
+                }
+              }}
+              onPointerUp={(e) => {
+                const startY = sheetDragStartYRef.current;
+                sheetDragStartYRef.current = null;
+                if (startY === null) return;
+                const deltaY = e.clientY - startY;
+                if (deltaY <= -28) {
+                  ignoreSheetHandleClickRef.current = true;
+                  setMobileSheetSnap((cur) => (cur === 'collapsed' ? 'half' : 'expanded'));
+                } else if (deltaY >= 28) {
+                  ignoreSheetHandleClickRef.current = true;
+                  setMobileSheetSnap((cur) => (cur === 'expanded' ? 'half' : 'collapsed'));
+                }
+              }}
+              onPointerCancel={() => {
+                sheetDragStartYRef.current = null;
+              }}
+              onClick={() => {
+                if (ignoreSheetHandleClickRef.current) {
+                  ignoreSheetHandleClickRef.current = false;
+                  return;
+                }
+                cycleMobileSheetSnap();
+              }}
+            >
+              <span className="mobile-sheet-grabber" aria-hidden="true" />
+              <span className="mobile-sheet-chevron" aria-hidden="true">
+                {mobileSheetSnap === 'expanded' ? (
+                  <ChevronDown size={14} />
+                ) : (
+                  <ChevronUp size={14} />
+                )}
+              </span>
+            </button>
+
+            <div className="mobile-sheet-tabs" role="tablist" aria-label="Studio controls">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileSheetTab === 'artwork'}
+                data-testid="mobile-tab-artwork"
+                className={`mobile-sheet-tab ${mobileSheetTab === 'artwork' ? 'active' : ''}`}
+                onClick={() => handleMobileTabClick('artwork')}
+              >
+                <ImageIcon size={14} />
+                <span>Artwork</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileSheetTab === 'mapping'}
+                data-testid="mobile-tab-mapping"
+                className={`mobile-sheet-tab ${mobileSheetTab === 'mapping' ? 'active' : ''}`}
+                onClick={() => handleMobileTabClick('mapping')}
+              >
+                <SlidersHorizontal size={14} />
+                <span>Map</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileSheetTab === 'print'}
+                data-testid="mobile-tab-print"
+                className={`mobile-sheet-tab ${mobileSheetTab === 'print' ? 'active' : ''}`}
+                onClick={() => handleMobileTabClick('print')}
+              >
+                <Printer size={14} />
+                <span>Print</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="sidebar-sections">
           {/* Step 1: Artwork */}
-          <div className="section">
+          <div
+            className="section"
+            data-section="artwork"
+            data-active={mobileSheetTab === 'artwork'}
+          >
             <div className="section-title">
               <span>Artwork</span>
               {isBaking && <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Updating…</span>}
@@ -1538,22 +1898,46 @@ export const App: React.FC = () => {
               <span className="field-label">Sample</span>
               <select
                 aria-label="Load sample"
-                value={inputTab === 'presets' ? activePreset : ''}
+                className="sample-select"
+                value={
+                  inputTab === 'presets'
+                    ? activeMinecraftBlock
+                      ? '__minecraft__'
+                      : activePreset
+                    : ''
+                }
                 onChange={(e) => {
-                  const val = e.target.value as PresetId;
-                  if (val) void selectPreset(val);
+                  const val = e.target.value;
+                  if (val && val !== '__minecraft__') void selectPreset(val as PresetId);
                 }}
-                style={{ maxWidth: 185 }}
               >
                 {inputTab !== 'presets' && <option value="">Custom upload</option>}
-                <option value="calibration">Calibration Cube</option>
-                <option value="dayton_dodge">Dayton Head Cube</option>
-                <option value="grass_procedural">Grass Block</option>
-                <option value="graticule_globe">Graticule Globe</option>
-                <option value="ref_luhman16b">Ref: Luhman 16B</option>
-                <option value="ref_minerboxes">Ref: Miner Boxes</option>
+                {inputTab === 'presets' && activeMinecraftBlock && (
+                  <option value="__minecraft__">
+                    {activeMinecraftBlock.name} ({activeMinecraftBlock.version})
+                  </option>
+                )}
+                {BUILTIN_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
               </select>
             </div>
+
+            <button
+              type="button"
+              className="btn btn-sm mc-browse-btn"
+              data-testid="btn-browse-minecraft"
+              onClick={() => {
+                setShowDiagnosticsPopover(false);
+                setShowViewOptionsPopover(false);
+                setShowMinecraftModal(true);
+              }}
+            >
+              <Box size={13} />
+              <span>Browse Minecraft Blocks…</span>
+            </button>
 
             <button
               type="button"
@@ -1697,7 +2081,12 @@ export const App: React.FC = () => {
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                           <FaceThumbnail
-                            buffer={applyFaceTransform(rawFaces[face], faceTransforms[face], 64)}
+                            buffer={applyFaceTransform(
+                              rawFaces[face],
+                              faceTransforms[face],
+                              64,
+                              effectiveSamplingMode,
+                            )}
                             size={38}
                           />
                           <div className="face-slot-actions" style={{ flexWrap: 'wrap' }}>
@@ -1763,7 +2152,11 @@ export const App: React.FC = () => {
           </div>
 
           {/* Step 2: Orientation & mapping */}
-          <div className="section">
+          <div
+            className="section"
+            data-section="mapping"
+            data-active={mobileSheetTab === 'mapping'}
+          >
             <div className="section-title">
               <span>Orientation &amp; mapping</span>
               {transformedFacesForNet && (
@@ -2119,7 +2512,11 @@ export const App: React.FC = () => {
           </div>
 
           {/* Step 3: Print setup */}
-          <div className="section">
+          <div
+            className="section"
+            data-section="print"
+            data-active={mobileSheetTab === 'print'}
+          >
             <div className="section-title">
               <span>Print setup</span>
             </div>
@@ -2241,6 +2638,17 @@ export const App: React.FC = () => {
                 </div>
 
                 <label className="field-row" style={{ cursor: 'pointer' }}>
+                  <span className="field-label">Crisp Pixel Art Scaling</span>
+                  <input
+                    type="checkbox"
+                    checked={effectiveSamplingMode === 'pixel'}
+                    onChange={(e) =>
+                      setSamplingModeOverride(e.target.checked ? 'pixel' : 'smooth')
+                    }
+                  />
+                </label>
+
+                <label className="field-row" style={{ cursor: 'pointer' }}>
                   <span className="field-label">Duplex Page 2 Back-Side Guide</span>
                   <input
                     type="checkbox"
@@ -2291,13 +2699,14 @@ export const App: React.FC = () => {
                     <ImageIcon size={11} />
                     JPEG
                   </button>
-                  <button type="button" className="btn btn-sm" onClick={handleExportSvg}>
+                  <button type="button" className="btn btn-sm" onClick={() => void handleExportSvg()}>
                     <FileText size={11} />
                     SVG
                   </button>
                 </div>
               </div>
             )}
+          </div>
           </div>
         </aside>
 
@@ -2503,6 +2912,16 @@ export const App: React.FC = () => {
                   showSeamMap={showSeamMap}
                   slotAssignments={slotAssignments}
                   sheetLabel={`${printLayout.sheetIn.toFixed(2)} in × ${printLayout.sheetIn.toFixed(2)} in (${printLayout.sheetMm.toFixed(1)} mm) · Cube ${printLayout.cubeEdgeMm.toFixed(1)} mm`}
+                  layoutSpec={printLayout}
+                  paperFormat={paperFormat}
+                  dpi={dpi}
+                  samplingMode={effectiveSamplingMode}
+                  includeDuplexBackGuide={includeDuplexBackGuide}
+                  includeFooterInstructions={includeFooterInstructions}
+                  showInspectPanel={showSheetInspectPanel}
+                  sheetTitle={
+                    activeMinecraftBlock ? `PhotoBomb3D — ${activeMinecraftBlock.name}` : undefined
+                  }
                 />
               </div>
             )}
@@ -2549,7 +2968,7 @@ export const App: React.FC = () => {
               )}
 
               {/* Calm Top-Left Hint or Side-by-Side Header Chips */}
-              <div className="viewport-overlay-labels" style={{ right: 140 }}>
+              <div className="viewport-overlay-labels viewport-overlay-labels--inset">
                 {viewportMode === 'compare' ? (
                   <>
                     <span className="viewport-chip" style={{ pointerEvents: 'auto' }}>
@@ -2592,27 +3011,8 @@ export const App: React.FC = () => {
 
               {viewportMode === 'compare' && activeSource?.mode === 'cube' && (
                 <div
+                  className="compare-mapper-hud"
                   data-testid="compare-mapper-hud"
-                  style={{
-                    position: 'absolute',
-                    bottom: 106,
-                    left: '50%',
-                    transform: 'translateX(-50%)',
-                    zIndex: 6,
-                    pointerEvents: 'auto',
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                    padding: '6px 10px',
-                    borderRadius: 10,
-                    background: 'rgba(24, 24, 27, 0.92)',
-                    border: '1px solid var(--border-strong)',
-                    backdropFilter: 'blur(8px)',
-                    fontSize: 11,
-                    maxWidth: '94%',
-                  }}
                 >
                   <div style={{ display: 'flex', gap: 3 }}>
                     {(
@@ -2705,6 +3105,7 @@ export const App: React.FC = () => {
                       : guidedMapStep === 'front' && guidedBlowholeFace
                         ? targetToCurrentSlot[guidedBlowholeFace]
                         : null,
+                  samplingMode: effectiveSamplingMode,
                 }}
                 interactions={{
                   onSelectTargetFace: handleSelectTargetFace,
@@ -2790,6 +3191,27 @@ export const App: React.FC = () => {
           </div>
         </main>
       </div>
+
+      <MinecraftBrowserModal
+        isOpen={showMinecraftModal}
+        onClose={() => setShowMinecraftModal(false)}
+        selectedVersion={minecraftVersion}
+        onChangeVersion={setMinecraftVersion}
+        activeBlockId={activeMinecraftBlock?.id ?? null}
+        onSelectBlock={({ id, name, version, faces }) => {
+          cdnUpgradeSeqRef.current++;
+          presetLoadSeqRef.current++;
+          clearGuidedState();
+          setDirectSheetOverride(null);
+          setUploadedLabel(null);
+          setActiveMinecraftBlock({ id, name, version });
+          setInputTab('presets');
+          setRawFaces(faces);
+          resetFaceTransforms();
+          applySeamlessFrontOrientation();
+          setSamplingModeOverride(null);
+        }}
+      />
     </div>
   );
 };

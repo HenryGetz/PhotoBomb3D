@@ -15,12 +15,17 @@ interface TestHooksState {
   selectedTargetFace: string | null;
   selectedPhysicalSlot: string | null;
   syncCompareCameras: boolean;
+  activePreset: string;
+  activeMinecraftBlock: { id: string; name: string; version: string } | null;
+  samplingMode: 'pixel' | 'smooth';
 }
 
 type WindowWithHooks = Window & {
   __waterbombTestHooks?: {
     getState: () => TestHooksState;
     setFoldT: (v: number) => void;
+    selectPreset: (id: string) => Promise<void>;
+    openMinecraftModal: () => void;
     setCameraSpherical: (a: number, e: number, r: number) => void;
     resetCamera: () => void;
     captureWebGLFaces: (n: number) => Record<string, Uint8ClampedArray>;
@@ -196,12 +201,20 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
+    // Allow optional live CDN crafting table upgrade if reachable, staying on default preset
+    await page.waitForTimeout(250);
+    await waitForInitialBake(page);
+    bakeSeq = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+    );
     await page.screenshot({ path: 'output/e2e-craft-default.png' });
 
     // 1. Default Seam-Free Orientation & Craft Redesign DOM/CSS Verification
     const initState = await page.evaluate(() =>
       (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
     );
+    expect(initState.activePreset).toBe('minecraft_crafting_table');
+    expect(initState.samplingMode).toBe('pixel');
     expect(initState.keepFrontSeamFree).toBe(true);
     expect(initState.blowholeFace).toBe('bottom');
     expect(initState.poleRollDeg).toBe(270);
@@ -247,7 +260,10 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.waitForTimeout(120);
     await expect(page.getByTestId('fold-caption')).toContainText('Drag to orbit');
 
-    // 3. Verify Diagnostics telemetry & Seam-Free Calibration Cube WebGL accuracy
+    // 3. Switch to Calibration Cube & Verify Diagnostics telemetry + Seam-Free Calibration WebGL accuracy
+    await page.getByLabel('Load sample').selectOption('calibration');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
     await page.getByTestId('btn-diagnostics-menu').click();
     await expect(page.getByTestId('audit-badge')).toContainText('Front 100.0% · Back Exposed 0.00%');
     await expect(page.getByTestId('ssim-badge')).toBeVisible({ timeout: 20000 });
@@ -494,12 +510,20 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByText('YAW')).toBeVisible();
     await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
 
-    // 9. Print Sheet (2D) & Calibration Cube PDF Download & Primary PDF Download
+    // 9. Print Sheet (2D) clean paper preview + Diagnostics Inspector + Calibration & Main PDF Download
     await page.getByLabel('Load sample').selectOption('dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(220);
+    await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
+    await expect(page.getByText('Seam & UV Region Key')).toHaveCount(0);
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('toggle-sheet-inspect').click();
+    await page.getByTestId('btn-diagnostics-menu').click();
     await expect(page.getByText('Flat-Sheet Inspector')).toBeVisible();
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('toggle-sheet-inspect').click();
+    await page.getByTestId('btn-diagnostics-menu').click();
 
     await page.getByRole('button', { name: '3D Cube' }).click();
     await page.waitForTimeout(200);
@@ -659,11 +683,19 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByLabel('Highlight Seam Slits').click();
     await page.getByTestId('btn-view-options').click();
 
-    // 3. 2D Print Sheet Inspector showing open slit paths & live physical placement table
+    // 3. Clean 2D Print Sheet Preview (no Inspector by default), toggle Inspect via Diagnostics
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(240);
+    await expect(page.getByText('Physical Paper Placement')).toHaveCount(0);
+    await expect(page.locator('.sheet-floating-pill')).toContainText(/US Letter.*300 DPI/);
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('toggle-sheet-inspect').click();
+    await page.getByTestId('btn-diagnostics-menu').click();
     await expect(page.getByText('Physical Paper Placement')).toBeVisible();
     await page.screenshot({ path: 'output/e2e-craft-sheet.png' });
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('toggle-sheet-inspect').click();
+    await page.getByTestId('btn-diagnostics-menu').click();
 
     // Verify 3D WebGL persistence after switching back from Print Sheet (2D)
     await page.getByRole('button', { name: '3D Cube' }).click();
@@ -729,8 +761,255 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/is-front/);
 
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await expect(page.getByText('Physical Paper Placement')).toHaveCount(0);
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('toggle-sheet-inspect').click();
+    await page.getByTestId('btn-diagnostics-menu').click();
     await expect(page.getByText('Physical Paper Placement')).toBeVisible();
     await expect(page.getByText(/Side Wall R .*LEFT/i)).toBeVisible();
     expect(errors).toEqual([]);
+  });
+
+  test('verifies 4 instant presets, clean 2D paper preview & duplex toggle, Minecraft Block Selector, and crisp pixel PDF export', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await page.goto('/');
+    let bakeSeq = await waitForInitialBake(page);
+
+    // 1. Check all 4 instant presets + samplingMode
+    await page.getByLabel('Load sample').selectOption('mario_question_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(120);
+    let st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('mario_question_block');
+    expect(st.samplingMode).toBe('pixel');
+    await page.screenshot({ path: 'output/e2e-mario-qblock.png' });
+
+    await page.getByLabel('Load sample').selectOption('minecraft_grass_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(250);
+    await waitForInitialBake(page);
+    bakeSeq = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+    );
+    const grassStats = await computeWebGLFaceStats(page, 64, 4);
+    expect(grassStats.top!.meanG).toBeGreaterThan(grassStats.top!.meanR + 15);
+    expect(grassStats.top!.meanG).toBeGreaterThan(grassStats.top!.meanB + 15);
+
+    await page.getByLabel('Load sample').selectOption('classic_d6_die');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(120);
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('classic_d6_die');
+    expect(st.samplingMode).toBe('smooth');
+    await page.screenshot({ path: 'output/e2e-d6-die.png' });
+
+    // 2. Crisp pixel-art 2D Print Sheet preview (true-to-paper, zero inspector clutter, Front/Back Guide + Zoom)
+    await page.getByLabel('Load sample').selectOption('minecraft_crafting_table');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(300);
+    await waitForInitialBake(page);
+    bakeSeq = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+    );
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await page.waitForTimeout(220);
+    await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
+    await expect(page.getByText('Seam & UV Region Key')).toHaveCount(0);
+    await expect(page.locator('.sheet-floating-pill')).toContainText(/US Letter.*print.*cube.*300 DPI/);
+    await page.screenshot({ path: 'output/e2e-desktop-2d.png' });
+
+    await page.getByRole('button', { name: 'Back Guide', exact: true }).click();
+    await page.waitForTimeout(140);
+    await expect(page.getByText('DUPLEX BACK-SIDE FOLD GUIDE')).toBeVisible();
+    await page.screenshot({ path: 'output/e2e-desktop-2d-duplex.png' });
+    await page.getByRole('button', { name: 'Front', exact: true }).click();
+    await page.getByRole('button', { name: '3D Cube', exact: true }).click();
+
+    // 3. Minecraft Version & Block Selector modal (11 Featured Blocks, 1.21.4 vs 1.12.2, search & load)
+    await page.getByTestId('btn-browse-minecraft').click();
+    await expect(page.getByTestId('mc-featured-grid')).toBeVisible();
+    await expect(page.getByTestId('mc-featured-grid').locator('button')).toHaveCount(11);
+    await page.waitForTimeout(350);
+    await page.screenshot({ path: 'output/e2e-minecraft-modal.png' });
+
+    await page.getByTestId('mc-version-1.12.2').click();
+    await page.waitForTimeout(160);
+    await page.getByTestId('mc-block-search').fill('tnt');
+    await page.waitForTimeout(120);
+    await page.getByTestId('mc-featured-grid').getByRole('button', { name: /TNT/i }).click();
+    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+      timeout: 25000,
+    });
+    await page.waitForFunction(() => {
+      const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st && !st.isBaking && st.activeMinecraftBlock?.id === 'tnt';
+    });
+    bakeSeq = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+    );
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activeMinecraftBlock?.id).toBe('tnt');
+    expect(st.activeMinecraftBlock?.version).toBe('1.12.2');
+    expect(st.samplingMode).toBe('pixel');
+    await page.screenshot({ path: 'output/e2e-minecraft-3d.png' });
+
+    // 4. 300 DPI PDF Export check on both pixel art (TNT) and smooth artwork (D6 Die)
+    const pixelPdfPromise = page.waitForEvent('download');
+    await page.getByTestId('btn-export-pdf').click();
+    const pixelPdf = await pixelPdfPromise;
+    expect(pixelPdf.suggestedFilename()).toMatch(/^photobomb3d-letter-\d+dpi\.pdf$/);
+
+    await page.getByLabel('Load sample').selectOption('classic_d6_die');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    const smoothPdfPromise = page.waitForEvent('download');
+    await page.getByTestId('btn-export-pdf').click();
+    const smoothPdf = await smoothPdfPromise;
+    expect(smoothPdf.suggestedFilename()).toMatch(/^photobomb3d-letter-\d+dpi\.pdf$/);
+
+    expect(errors).toEqual([]);
+  });
+
+  test('verifies Mobile Safari layout (390x844, touch) & simulated GitHub Pages /photobomb3d/ subpath hosting', async ({
+    browser,
+  }) => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const http = await import('node:http');
+    const distDir = path.resolve(process.cwd(), 'dist');
+
+    const mimeMap: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.svg': 'image/svg+xml',
+      '.map': 'application/json; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+    };
+
+    const server = http.createServer((req, res) => {
+      const reqPath = (req.url ?? '/').split('?')[0] ?? '/';
+      if (!reqPath.startsWith('/photobomb3d')) {
+        res.statusCode = 404;
+        res.end('Not Found Outside Subpath');
+        return;
+      }
+      let rel = reqPath.slice('/photobomb3d'.length);
+      if (rel === '' || rel === '/') rel = '/index.html';
+      const fullPath = path.join(distDir, rel.replace(/^\/+/, ''));
+      if (!fullPath.startsWith(distDir) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+        res.statusCode = 404;
+        res.end('Not Found');
+        return;
+      }
+      const ext = path.extname(fullPath).toLowerCase();
+      res.setHeader('Content-Type', mimeMap[ext] ?? 'application/octet-stream');
+      fs.createReadStream(fullPath).pipe(res);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 4199;
+    const subpathUrl = `http://127.0.0.1:${port}/photobomb3d/`;
+
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    const failed404s: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+    page.on('response', (res) => {
+      if (res.url().startsWith(`http://127.0.0.1:${port}`) && res.status() >= 400) {
+        failed404s.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    try {
+      await page.goto(subpathUrl);
+      let bakeSeq = await waitForInitialBake(page);
+
+      // 1. Mobile Header & Layout Overflow Verification
+      const layoutMetrics = await page.evaluate(() => {
+        const topbar = document.querySelector<HTMLElement>('.topbar')!;
+        const printBtn = document.querySelector<HTMLElement>('[data-testid="btn-export-pdf"]')!;
+        const mainArea = document.querySelector<HTMLElement>('.main-area')!;
+        const sidebar = document.querySelector<HTMLElement>('[data-testid="guided-sidebar"]')!;
+        const artworkTab = document.querySelector<HTMLElement>('[data-testid="mobile-tab-artwork"]')!;
+        return {
+          docScrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+          topbarScrollW: topbar.scrollWidth,
+          topbarClientW: topbar.clientWidth,
+          printRect: printBtn.getBoundingClientRect().toJSON(),
+          mainTop: mainArea.getBoundingClientRect().top,
+          sidebarTop: sidebar.getBoundingClientRect().top,
+          tabHeight: artworkTab.getBoundingClientRect().height,
+        };
+      });
+
+      expect(layoutMetrics.docScrollW).toBeLessThanOrEqual(layoutMetrics.innerW);
+      expect(layoutMetrics.topbarScrollW).toBeLessThanOrEqual(layoutMetrics.topbarClientW + 1);
+      expect(layoutMetrics.printRect.right).toBeLessThanOrEqual(390);
+      expect(layoutMetrics.printRect.width).toBeGreaterThan(40);
+      expect(layoutMetrics.mainTop).toBeLessThan(layoutMetrics.sidebarTop);
+      expect(layoutMetrics.tabHeight).toBeGreaterThanOrEqual(40);
+
+      await page.screenshot({ path: 'output/e2e-mobile-3d.png' });
+
+      // 2. Load relative public asset preset (Dayton) under /photobomb3d/ subpath
+      await page.getByLabel('Load sample').selectOption('dayton_dodge');
+      bakeSeq = await waitNextBake(page, bakeSeq);
+
+      // Switch to Map bottom tab & verify collapsible grabber handle
+      await page.getByTestId('mobile-tab-mapping').click();
+      await page.waitForTimeout(160);
+      await expect(page.getByTestId('mini-cube-net')).toBeVisible();
+      await page.screenshot({ path: 'output/e2e-mobile-map.png' });
+
+      const expandHandle = page.getByTestId('mobile-sheet-handle');
+      if ((await expandHandle.count()) > 0) {
+        await expandHandle.click();
+        await page.waitForTimeout(150);
+        const snapExpanded = await page
+          .getByTestId('guided-sidebar')
+          .getAttribute('data-mobile-snap');
+        expect(['expanded', 'collapsed']).toContain(snapExpanded);
+        await expandHandle.click();
+        await page.waitForTimeout(150);
+      }
+
+      // Switch to 2D Print View on mobile -> clean full-width paper preview (no split inspector!)
+      await page.getByRole('button', { name: '2D', exact: true }).click();
+      await page.waitForTimeout(240);
+      await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
+      await expect(page.locator('.sheet-paper-page')).toBeVisible();
+      const sheetOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      );
+      expect(sheetOverflow).toBe(true);
+      await page.screenshot({ path: 'output/e2e-mobile-2d.png' });
+
+      expect(failed404s).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

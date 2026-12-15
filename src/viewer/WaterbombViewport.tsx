@@ -56,15 +56,15 @@ export const WaterbombViewport: React.FC<WaterbombViewportProps> = ({
 
   useEffect(() => {
     if (sheet && ctrlRef.current) {
-      ctrlRef.current.setSheetTexture(sheet);
+      ctrlRef.current.setSheetTexture(sheet, options.samplingMode);
     }
-  }, [sheet]);
+  }, [sheet, options.samplingMode]);
 
   useEffect(() => {
     if (referenceFaces && ctrlRef.current) {
-      ctrlRef.current.setReferenceFaces(referenceFaces);
+      ctrlRef.current.setReferenceFaces(referenceFaces, options.samplingMode);
     }
-  }, [referenceFaces]);
+  }, [referenceFaces, options.samplingMode]);
 
   useEffect(() => {
     if (ctrlRef.current) {

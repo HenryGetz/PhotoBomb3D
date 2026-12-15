@@ -10,7 +10,7 @@ import {
   type InflationMode,
   type RgbaBuffer,
 } from '../origami/index.ts';
-import type { CubeTextureFaces } from '../baker/index.ts';
+import type { CubeTextureFaces, SamplingMode } from '../baker/index.ts';
 
 export type ViewportMode = 'simulator' | 'compare' | 'sheet';
 
@@ -36,6 +36,7 @@ export interface SceneOptions {
   readonly guidedCandidateFaces?: ReadonlySet<CubeFaceId> | null;
   readonly guidedPreviewPlacements?: Partial<Record<CubeFaceId, GuidedPreviewRole>> | null;
   readonly guidedBlowholeSlot?: CubeFaceId | null;
+  readonly samplingMode?: SamplingMode;
 }
 
 export interface SceneInteractionCallbacks {
@@ -60,7 +61,24 @@ const ROLE_COLORS: Record<FacetRegionRole, [number, number, number]> = {
   tucked_corner: [0.85, 0.45, 0.65],
 };
 
-function rgbaBufferToDataTexture(buf: RgbaBuffer, flipY = true): THREE.DataTexture {
+function applyTextureSampling(tex: THREE.DataTexture, samplingMode: SamplingMode = 'smooth'): void {
+  if (samplingMode === 'pixel') {
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+  } else {
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = true;
+  }
+  tex.needsUpdate = true;
+}
+
+function rgbaBufferToDataTexture(
+  buf: RgbaBuffer,
+  flipY = true,
+  samplingMode: SamplingMode = 'smooth',
+): THREE.DataTexture {
   const tex = new THREE.DataTexture(
     new Uint8Array(buf.data),
     buf.width,
@@ -68,11 +86,8 @@ function rgbaBufferToDataTexture(buf: RgbaBuffer, flipY = true): THREE.DataTextu
     THREE.RGBAFormat,
   );
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearMipmapLinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.generateMipmaps = true;
   tex.flipY = flipY;
-  tex.needsUpdate = true;
+  applyTextureSampling(tex, samplingMode);
   return tex;
 }
 
@@ -246,6 +261,10 @@ export class WaterbombViewerController {
     this.controlsMain.enableDamping = true;
     this.controlsMain.dampingFactor = 0.08;
     this.controlsMain.target.set(0, 0, 0);
+    this.controlsMain.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     this.controlsMain.addEventListener('change', () => {
       this.needsRender = true;
     });
@@ -255,6 +274,10 @@ export class WaterbombViewerController {
     this.controlsRef.dampingFactor = 0.08;
     this.controlsRef.target.set(0, 0, 0);
     this.controlsRef.enabled = false;
+    this.controlsRef.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     this.controlsRef.addEventListener('change', () => {
       this.needsRender = true;
     });
@@ -557,6 +580,7 @@ export class WaterbombViewerController {
     this.sceneMain.add(this.diffOverlayGroup);
 
     const dom = this.renderer.domElement;
+    dom.style.touchAction = 'none';
     dom.addEventListener('pointerdown', this.handlePointerDown);
     dom.addEventListener('pointermove', this.handlePointerMove);
     dom.addEventListener('pointerup', this.handlePointerUp);
@@ -605,21 +629,23 @@ export class WaterbombViewerController {
     scene.add(hemi, key, fill, rim);
   }
 
-  public setSheetTexture(sheet: RgbaBuffer): void {
+  public setSheetTexture(sheet: RgbaBuffer, samplingMode?: SamplingMode): void {
+    const mode = samplingMode ?? this.currentOptions.samplingMode ?? 'smooth';
     if (this.sheetTex) this.sheetTex.dispose();
     // Three.js DataTexture with flipY = true expects row 0 at bottom (v=0), whereas RgbaBuffer has row 0 at top (v=1).
     // flipY = true automatically flips row 0 to bottom!
-    this.sheetTex = rgbaBufferToDataTexture(sheet, true);
+    this.sheetTex = rgbaBufferToDataTexture(sheet, true, mode);
     this.frontMat.map = this.sheetTex;
     this.frontMat.needsUpdate = true;
     this.renderCurrentFrame();
   }
 
-  public setReferenceFaces(faces: CubeTextureFaces): void {
+  public setReferenceFaces(faces: CubeTextureFaces, samplingMode?: SamplingMode): void {
+    const mode = samplingMode ?? this.currentOptions.samplingMode ?? 'smooth';
     for (const faceId of CUBE_FACE_IDS) {
       const oldMap = this.refCubeMaterials[faceId].map;
       if (oldMap) oldMap.dispose();
-      const tex = rgbaBufferToDataTexture(faces[faceId], true);
+      const tex = rgbaBufferToDataTexture(faces[faceId], true, mode);
       this.refCubeMaterials[faceId].map = tex;
       this.refCubeMaterials[faceId].color.setHex(0xffffff);
       this.refCubeMaterials[faceId].needsUpdate = true;
@@ -645,7 +671,20 @@ export class WaterbombViewerController {
   }
 
   public updateSceneOptions(opts: SceneOptions): void {
+    const prevSampling = this.currentOptions.samplingMode ?? 'smooth';
+    const nextSampling = opts.samplingMode ?? 'smooth';
     this.currentOptions = opts;
+    if (prevSampling !== nextSampling) {
+      if (this.sheetTex) {
+        applyTextureSampling(this.sheetTex, nextSampling);
+      }
+      for (const faceId of CUBE_FACE_IDS) {
+        const tex = this.refCubeMaterials[faceId].map;
+        if (tex instanceof THREE.DataTexture) {
+          applyTextureSampling(tex, nextSampling);
+        }
+      }
+    }
     const effectiveT = opts.guidedMode ? 5 : opts.t;
     const meshState = evaluateFoldMesh(effectiveT, {
       inflationMode: opts.inflationMode,
@@ -1152,7 +1191,7 @@ export class WaterbombViewerController {
     this.isPointerDown = false;
     this.pointerDownPos = null;
     if (!down) return;
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
     const picked = this.pickFaceAtClientPos(e.clientX, e.clientY);
     if (!picked) return;
     if (picked.pane === 'left') {

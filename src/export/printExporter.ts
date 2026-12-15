@@ -1,4 +1,6 @@
+/// <reference types="vite/client" />
 import { PDFDocument, StandardFonts, rgb, type PDFPage } from 'pdf-lib';
+import type { SamplingMode } from '../baker/index.ts';
 import { WATERBOMB_GRAPH, type RgbaBuffer } from '../origami/index.ts';
 import { getCreaseStrokeStyle, type CreaseGuideStyle } from './creaseOverlay.ts';
 
@@ -220,24 +222,362 @@ export async function generateWaterbombPdf(
   return { pdfBytes, layout };
 }
 
-/** Browser helper: encode RgbaBuffer to PNG Uint8Array via OffscreenCanvas or HTMLCanvasElement */
-export async function encodeRgbaToPngBytes(buf: RgbaBuffer): Promise<Uint8Array> {
+function createImageDataFromBuffer(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  buf: RgbaBuffer,
+): ImageData {
+  const pixels = new Uint8ClampedArray(buf.data);
+  if (typeof ImageData !== 'undefined') {
+    return new ImageData(pixels, buf.width, buf.height);
+  }
+  const imgData = ctx.createImageData(buf.width, buf.height);
+  imgData.data.set(pixels);
+  return imgData;
+}
+
+function releaseCanvasMemory(canvas: { width: number; height: number }): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/**
+ * Browser helper: encode RgbaBuffer to PNG or JPEG Blob via OffscreenCanvas or HTMLCanvasElement,
+ * releasing temporary canvas backing memory right after encoding finishes.
+ */
+export async function encodeRgbaToRasterBlob(
+  buf: RgbaBuffer,
+  mime: 'image/png' | 'image/jpeg',
+  quality = 0.96,
+  samplingMode: SamplingMode = 'smooth',
+): Promise<Blob> {
+  if (buf.width <= 0 || buf.height <= 0) {
+    throw new RangeError(`Invalid RGBA buffer dimensions: ${buf.width}x${buf.height}`);
+  }
+
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(buf.width, buf.height);
-    const ctx = canvas.getContext('2d')!;
-    const imgData = new ImageData(new Uint8ClampedArray(buf.data), buf.width, buf.height);
-    ctx.putImageData(imgData, 0, 0);
-    const blob = await canvas.convertToBlob({ type: 'image/png' });
-    return new Uint8Array(await blob.arrayBuffer());
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Failed to acquire 2D OffscreenCanvas context');
+      }
+      ctx.imageSmoothingEnabled = samplingMode === 'smooth';
+      ctx.putImageData(createImageDataFromBuffer(ctx, buf), 0, 0);
+      return await canvas.convertToBlob(
+        mime === 'image/jpeg' ? { type: mime, quality } : { type: mime },
+      );
+    } finally {
+      releaseCanvasMemory(canvas);
+    }
   }
+
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas raster encoding requires OffscreenCanvas or DOM document');
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = buf.width;
   canvas.height = buf.height;
-  const ctx = canvas.getContext('2d')!;
-  const imgData = new ImageData(new Uint8ClampedArray(buf.data), buf.width, buf.height);
-  ctx.putImageData(imgData, 0, 0);
-  const blob = await new Promise<Blob>((resolve) =>
-    canvas.toBlob((b) => resolve(b!), 'image/png'),
-  );
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Failed to acquire 2D canvas context');
+    }
+    ctx.imageSmoothingEnabled = samplingMode === 'smooth';
+    ctx.putImageData(createImageDataFromBuffer(ctx, buf), 0, 0);
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => {
+          if (b) {
+            resolve(b);
+          } else {
+            reject(new Error(`Canvas toBlob returned null for ${mime}`));
+          }
+        },
+        mime,
+        mime === 'image/jpeg' ? quality : undefined,
+      );
+    });
+  } finally {
+    releaseCanvasMemory(canvas);
+  }
+}
+
+/** Browser helper: encode RgbaBuffer to PNG Uint8Array via OffscreenCanvas or HTMLCanvasElement */
+export async function encodeRgbaToPngBytes(
+  buf: RgbaBuffer,
+  samplingMode: SamplingMode = 'smooth',
+): Promise<Uint8Array> {
+  const blob = await encodeRgbaToRasterBlob(buf, 'image/png', undefined, samplingMode);
   return new Uint8Array(await blob.arrayBuffer());
+}
+
+/**
+ * Resolves a relative public asset path (e.g. 'presets/dayton-dodge-cube.jpg') against Vite BASE_URL,
+ * handling './', '/photobomb3d/', and '/' cleanly without leading double slashes.
+ */
+export function resolveStaticAssetUrl(relativePath: string, baseUrl?: string): string {
+  if (/^(?:https?:|data:|blob:)/i.test(relativePath)) {
+    return relativePath;
+  }
+
+  const rawBase =
+    baseUrl ??
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.BASE_URL
+      : undefined) ??
+    './';
+
+  let normalizedBase = (rawBase || './').trim();
+  if (!normalizedBase || normalizedBase === '.') {
+    normalizedBase = './';
+  }
+  normalizedBase = normalizedBase
+    .replace(/^\/\/+/, '/')
+    .replace(/([^:]\/)\/+/g, '$1');
+  if (!normalizedBase.endsWith('/')) {
+    normalizedBase += '/';
+  }
+
+  const cleanPath = relativePath.replace(/^(?:\.\/|\/)+/, '');
+  return `${normalizedBase}${cleanPath}`;
+}
+
+/**
+ * Returns the maximum recommended client texture dimension: 1024 on mobile/touch/narrow viewports
+ * to stay comfortably within iOS Safari memory limits, and 2048 on desktop.
+ */
+export function getMaxClientTextureDim(
+  viewportWidth?: number,
+  isCoarsePointer?: boolean,
+): number {
+  const resolvedWidth =
+    viewportWidth ??
+    (typeof window !== 'undefined' && typeof window.innerWidth === 'number'
+      ? window.innerWidth
+      : 1440);
+  const resolvedCoarse =
+    isCoarsePointer ??
+    (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(pointer: coarse)')?.matches)
+      : false);
+  return (Number.isFinite(resolvedWidth) && resolvedWidth < 768) || resolvedCoarse ? 1024 : 2048;
+}
+
+function downscaleRgbaNearest(buf: RgbaBuffer, dstWidth: number, dstHeight: number): RgbaBuffer {
+  const srcW = buf.width;
+  const srcH = buf.height;
+  const src = buf.data;
+  const dst = new Uint8ClampedArray(dstWidth * dstHeight * 4);
+
+  for (let dy = 0; dy < dstHeight; dy++) {
+    const sy = Math.min(srcH - 1, Math.floor(((dy + 0.5) * srcH) / dstHeight));
+    const rowSrcOffset = sy * srcW;
+    const rowDstOffset = dy * dstWidth;
+    for (let dx = 0; dx < dstWidth; dx++) {
+      const sx = Math.min(srcW - 1, Math.floor(((dx + 0.5) * srcW) / dstWidth));
+      const si = (rowSrcOffset + sx) * 4;
+      const di = (rowDstOffset + dx) * 4;
+      dst[di] = src[si]!;
+      dst[di + 1] = src[si + 1]!;
+      dst[di + 2] = src[si + 2]!;
+      dst[di + 3] = src[si + 3]!;
+    }
+  }
+  return { width: dstWidth, height: dstHeight, data: dst };
+}
+
+function downscaleRgbaSmooth(buf: RgbaBuffer, dstWidth: number, dstHeight: number): RgbaBuffer {
+  const srcW = buf.width;
+  const srcH = buf.height;
+  const src = buf.data;
+  const dst = new Uint8ClampedArray(dstWidth * dstHeight * 4);
+
+  for (let dy = 0; dy < dstHeight; dy++) {
+    const fy0 = (dy * srcH) / dstHeight;
+    const fy1 = ((dy + 1) * srcH) / dstHeight;
+    const y0 = Math.floor(fy0);
+    const y1 = Math.min(srcH - 1, Math.ceil(fy1) - 1);
+
+    for (let dx = 0; dx < dstWidth; dx++) {
+      const fx0 = (dx * srcW) / dstWidth;
+      const fx1 = ((dx + 1) * srcW) / dstWidth;
+      const x0 = Math.floor(fx0);
+      const x1 = Math.min(srcW - 1, Math.ceil(fx1) - 1);
+
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let weightSum = 0;
+
+      for (let sy = y0; sy <= y1; sy++) {
+        const wy = Math.min(fy1, sy + 1) - Math.max(fy0, sy);
+        if (wy <= 0) continue;
+        const rowOffset = sy * srcW;
+        for (let sx = x0; sx <= x1; sx++) {
+          const wx = Math.min(fx1, sx + 1) - Math.max(fx0, sx);
+          if (wx <= 0) continue;
+          const w = wx * wy;
+          const si = (rowOffset + sx) * 4;
+          r += src[si]! * w;
+          g += src[si + 1]! * w;
+          b += src[si + 2]! * w;
+          a += src[si + 3]! * w;
+          weightSum += w;
+        }
+      }
+
+      const di = (dy * dstWidth + dx) * 4;
+      if (weightSum > 0) {
+        const inv = 1 / weightSum;
+        dst[di] = Math.round(r * inv);
+        dst[di + 1] = Math.round(g * inv);
+        dst[di + 2] = Math.round(b * inv);
+        dst[di + 3] = Math.round(a * inv);
+      }
+    }
+  }
+  return { width: dstWidth, height: dstHeight, data: dst };
+}
+
+/**
+ * Caps oversized RGBA images (e.g. 12MP iPhone camera roll photos) to <= maxDim along the longest side
+ * using nearest-neighbor ('pixel') or area-averaged ('smooth') resampling in pure typed arrays.
+ */
+export function downscaleRgbaIfNeeded(
+  buf: RgbaBuffer,
+  maxDim: number,
+  samplingMode: SamplingMode = 'smooth',
+): RgbaBuffer {
+  if (!Number.isFinite(maxDim) || maxDim < 1) {
+    throw new RangeError(`maxDim must be a positive finite number, got ${maxDim}`);
+  }
+  const cappedMax = Math.floor(maxDim);
+  const longest = Math.max(buf.width, buf.height);
+  if (longest <= cappedMax || buf.width <= 0 || buf.height <= 0) {
+    return buf;
+  }
+
+  const scale = cappedMax / longest;
+  const dstWidth = Math.max(1, Math.min(cappedMax, Math.round(buf.width * scale)));
+  const dstHeight = Math.max(1, Math.min(cappedMax, Math.round(buf.height * scale)));
+
+  return samplingMode === 'pixel'
+    ? downscaleRgbaNearest(buf, dstWidth, dstHeight)
+    : downscaleRgbaSmooth(buf, dstWidth, dstHeight);
+}
+
+function isMobileTouchEnvironment(): boolean {
+  const hasNarrowViewport =
+    typeof window !== 'undefined' &&
+    typeof window.innerWidth === 'number' &&
+    Number.isFinite(window.innerWidth) &&
+    window.innerWidth < 768;
+
+  const hasCoarsePointer =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    Boolean(window.matchMedia('(pointer: coarse)')?.matches);
+
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : '';
+  const isMobileUa = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  const isIpadOsDesktopMode =
+    typeof navigator !== 'undefined' &&
+    /Macintosh/i.test(ua) &&
+    typeof navigator.maxTouchPoints === 'number' &&
+    navigator.maxTouchPoints > 1;
+
+  return hasNarrowViewport || hasCoarsePointer || isMobileUa || isIpadOsDesktopMode;
+}
+
+/**
+ * Returns true when running in a mobile/touch environment whose native Web Share API
+ * supports sharing the given File (enabling iOS Share Sheet AirPrint and Save to Files).
+ */
+export function isMobileShareSupported(file: File): boolean {
+  if (!isMobileTouchEnvironment()) {
+    return false;
+  }
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.share !== 'function' ||
+    typeof navigator.canShare !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    return navigator.canShare({ files: [file] });
+  } catch {
+    return false;
+  }
+}
+
+function inferMimeFromFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  if (typeof document === 'undefined') {
+    throw new Error('Blob download fallback requires a DOM document');
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  const parent = document.body ?? document.documentElement;
+  parent?.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
+ * Exports a Blob via the native Web Share Sheet (AirPrint / Save to Files) on supported mobile/touch
+ * devices, returning 'cancelled' on AbortError and falling back to <a download> on desktop.
+ */
+export async function exportOrShareBlob(
+  blob: Blob,
+  filename: string,
+  shareTitle?: string,
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  if (typeof File !== 'undefined') {
+    const file = new File([blob], filename, {
+      type: blob.type || inferMimeFromFilename(filename),
+    });
+    if (isMobileShareSupported(file)) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: shareTitle ?? 'PhotoBomb3D Print Sheet',
+        });
+        return 'shared';
+      } catch (err) {
+        if (isAbortError(err)) {
+          return 'cancelled';
+        }
+      }
+    }
+  }
+
+  triggerBlobDownload(blob, filename);
+  return 'downloaded';
 }
