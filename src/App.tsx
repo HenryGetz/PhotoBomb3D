@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Download,
   FileText,
+  Github,
   Image as ImageIcon,
   Loader2,
   MoreHorizontal,
@@ -1799,6 +1800,17 @@ export const App: React.FC = () => {
         </div>
 
         <div className="topbar-right">
+          <a
+            href="https://github.com/HenryGetz/PhotoBomb3D"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-sm github-link"
+            aria-label="View PhotoBomb3D on GitHub"
+            title="View PhotoBomb3D on GitHub"
+            data-testid="link-github"
+          >
+            <Github size={15} aria-hidden="true" />
+          </a>
           <div className="popover-wrap">
             <button
               type="button"
