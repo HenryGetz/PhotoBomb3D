@@ -53,6 +53,10 @@ async function waitForInitialBake(page: Page): Promise<number> {
     const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
     return !!st && st.hasBake && !st.isBaking;
   });
+  await page.waitForFunction(() => {
+    const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+    return !!st && Math.abs(st.foldT - 5) < 0.05;
+  });
   await page.waitForTimeout(150);
   return page.evaluate(
     () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
@@ -287,7 +291,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     }));
     expect(sidebarFit.scrollHeight).toBeLessThanOrEqual(sidebarFit.clientHeight + 2);
 
-    // Check View Options & Advanced Print sliders/checkboxes also use custom appearance
+    // Check View options & Advanced Print sliders/checkboxes also use custom appearance
     await page.getByTestId('btn-view-options').click();
     await assertCraftControlsAndPalette(page);
     await page.getByTestId('btn-view-options').click();
@@ -318,7 +322,9 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     bakeSeq = await waitNextBake(page, bakeSeq);
 
     await page.getByTestId('btn-diagnostics-menu').click();
-    await expect(page.getByTestId('audit-badge')).toContainText('Front 100.0% · Back Exposed 0.00%');
+    await expect(page.getByTestId('audit-badge')).toContainText('Front 100.0% · Back 0.00%');
+    const auditBadgeBox = await page.getByTestId('audit-badge').boundingBox();
+    expect(auditBadgeBox!.height).toBeLessThan(28);
     await expect(page.getByTestId('ssim-badge')).toBeVisible({ timeout: 20000 });
     const seamFreeSsimText = await page.getByTestId('ssim-badge').innerText();
     await page.getByTestId('btn-diagnostics-menu').click();
@@ -327,9 +333,9 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(seamFreeSsimMatch).not.toBeNull();
     expect(Number(seamFreeSsimMatch![1])).toBeGreaterThan(97);
 
-    // Verify Seam-Free WebGL 6-face accuracy (Crisp Cube with Front art on seamless Right slot)
+    // Verify Seam-Free WebGL 6-face accuracy (Crisp cube with Front art on seamless Right slot)
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
+    await page.getByRole('button', { name: 'Crisp cube', exact: true }).click();
     await page.getByTestId('btn-view-options').click();
     await page.waitForTimeout(140);
 
@@ -357,8 +363,8 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(await page.locator('.mini-net-cell.has-blowhole').count()).toBe(1);
     await expect(page.getByTestId('guided-sidebar').getByRole('button', { name: 'Flip', exact: true })).toHaveCount(0);
 
-    // Set Front puts 'top' onto the primary front-viewing seamless surface
-    await page.locator('.face-action-bar').getByRole('button', { name: 'Set Front' }).click();
+    // Set front puts 'top' onto the primary front-viewing seamless surface
+    await page.locator('.face-action-bar').getByRole('button', { name: 'Set front' }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await expect(page.getByTestId('mini-net-face-top')).toHaveClass(/is-front/);
 
@@ -367,13 +373,13 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.locator('.face-action-bar').getByRole('button', { name: 'Blowhole' }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/has-blowhole/);
-    await expect(page.getByLabel('Blowhole Placement')).toHaveValue('left');
+    await expect(page.getByLabel('Blowhole placement')).toHaveValue('left');
 
     // Restore internal Dayton preset (resets transforms + seam-free front), then test 3D simulator click
     await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Real Paper', exact: true }).click();
+    await page.getByRole('button', { name: 'Real paper', exact: true }).click();
     await page.getByTestId('btn-view-options').click();
     await page.waitForTimeout(150);
 
@@ -412,7 +418,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mini-net-face-front')).toHaveAttribute('aria-pressed', 'true');
     await page.screenshot({ path: 'output/e2e-craft-mini-net-mapping.png' });
 
-    // 5. Standard Calibration Cube (Keep front face seam-free UNCHECKED): Crisp + Soft Balloon WebGL 6-face accuracy
+    // 5. Standard Calibration Cube (Keep front face seam-free UNCHECKED): Crisp + Soft balloon WebGL 6-face accuracy
     await loadInternalPreset(page, 'calibration');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByLabel('Keep front face seam-free').uncheck();
@@ -426,7 +432,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(stdCalState.poleRollDeg).toBe(0);
 
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
+    await page.getByRole('button', { name: 'Crisp cube', exact: true }).click();
     await page.getByTestId('btn-view-options').click();
     await page.waitForTimeout(120);
 
@@ -444,9 +450,9 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(stdSsimText).toContain('Orientation OK');
     expect(Number(stdSsimText.match(/SSIM\s+([\d.]+)%/)![1])).toBeGreaterThan(97);
 
-    // Soft Balloon mode on Standard Calibration Cube
+    // Soft balloon mode on Standard Calibration Cube
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Soft Balloon', exact: true }).click();
+    await page.getByRole('button', { name: 'Soft balloon', exact: true }).click();
     await page.getByTestId('btn-view-options').click();
     await page.waitForTimeout(180);
     await page.screenshot({ path: 'output/e2e-balloon-cal.png' });
@@ -459,18 +465,18 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(balloonWebGLStats.front!.meanR).toBeGreaterThan(balloonWebGLStats.front!.meanB);
     expect(balloonWebGLStats.right!.meanB).toBeGreaterThan(balloonWebGLStats.right!.meanR);
 
-    // Side-by-Side + Diff Heatmap on Calibration Cube
+    // Side-by-side + Diff heatmap on Calibration Cube
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Crisp Cube', exact: true }).click();
-    await page.getByRole('button', { name: 'Side-by-Side', exact: true }).click();
+    await page.getByRole('button', { name: 'Crisp cube', exact: true }).click();
+    await page.getByRole('button', { name: 'Side-by-side', exact: true }).click();
     await page.waitForTimeout(220);
     await page.getByTestId('btn-view-options').click();
-    await page.getByLabel('Diff Heatmap').click();
+    await page.getByLabel('Diff heatmap').click();
     await page.getByTestId('btn-view-options').click();
     await page.waitForTimeout(220);
     await page.screenshot({ path: 'output/e2e-diff-heatmap.png' });
     await page.getByTestId('btn-view-options').click();
-    await page.getByLabel('Diff Heatmap').click();
+    await page.getByLabel('Diff heatmap').click();
     await page.getByTestId('btn-view-options').click();
 
     // 6. Reference PDFs in WebGL viewport
@@ -553,27 +559,27 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(afterCrossDropState.blowholeFace).toBe('bottom');
     expect(afterCrossDropState.poleRollDeg).toBe(270);
 
-    // 8. Check Adjust Input Layout tabs & restore Calibration/Dayton
-    await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
-    await page.getByRole('button', { name: 'Cross Net', exact: true }).click();
-    await expect(page.getByText('Grid Scale')).toBeVisible();
-    await page.getByRole('button', { name: '6 Faces', exact: true }).click();
+    // 8. Check Adjust input layout tabs & restore Calibration/Dayton
+    await page.getByRole('button', { name: 'Adjust input layout' }).click();
+    await page.getByRole('button', { name: 'Cross net', exact: true }).click();
+    await expect(page.getByText('Grid scale')).toBeVisible();
+    await page.getByRole('button', { name: '6 faces', exact: true }).click();
     await expect(page.locator('.face-slot-header').first()).toBeVisible();
-    await page.getByRole('button', { name: '360° Map', exact: true }).click();
+    await page.getByRole('button', { name: '360° map', exact: true }).click();
     await expect(page.getByText('YAW')).toBeVisible();
-    await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
+    await page.getByRole('button', { name: 'Adjust input layout' }).click();
 
     // 9. Print Sheet (2D) clean paper preview + Diagnostics Inspector + Calibration & Main PDF Download
     await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(220);
-    await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
-    await expect(page.getByText('Seam & UV Region Key')).toHaveCount(0);
+    await expect(page.getByText('Flat-sheet inspector')).toHaveCount(0);
+    await expect(page.getByText('Seam & UV region key')).toHaveCount(0);
     await page.getByTestId('btn-diagnostics-menu').click();
     await page.getByTestId('toggle-sheet-inspect').click();
     await page.getByTestId('btn-diagnostics-menu').click();
-    await expect(page.getByText('Flat-Sheet Inspector')).toBeVisible();
+    await expect(page.getByText('Flat-sheet inspector')).toBeVisible();
     await page.getByTestId('btn-diagnostics-menu').click();
     await page.getByTestId('toggle-sheet-inspect').click();
     await page.getByTestId('btn-diagnostics-menu').click();
@@ -596,7 +602,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(errors).toEqual([]);
   });
 
-  test('renders Dayton Real Paper fold keyframes (0.0..1.0), Side-by-Side mapping, Spin/Rotate, and 2D Seam Inspector', async ({
+  test('renders Dayton Real paper fold keyframes (0.0..1.0), Side-by-side mapping, Spin/Rotate, and 2D Seam Inspector', async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -629,7 +635,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // 1. Capture Dayton Real Paper fold keyframes + dense late-stage Step 5 & 5->6 frames
+    // 1. Capture Dayton Real paper fold keyframes + dense late-stage Step 5 & 5->6 frames
     const keyframes: ReadonlyArray<readonly [string, number, string]> = [
       ['p000', 0.0, 'output/e2e-fold-p000.png'],
       ['p018', 0.9, 'output/e2e-fold-p018.png'],
@@ -661,12 +667,12 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.waitForTimeout(140);
     await page.screenshot({ path: 'output/render-real-blowhole.png' });
 
-    // Restore default 3/4 view & verify Technical Placement Table ('Standard', '↑ Up', 'Seamless Wall')
+    // Restore default 3/4 view & verify Technical placement table ('Standard', '↑ Up', 'Seamless wall')
     await page.evaluate(() => {
       (window as unknown as WindowWithHooks).__waterbombTestHooks!.resetCamera();
     });
     await page.getByTestId('btn-diagnostics-menu').click();
-    await page.getByRole('button', { name: 'Technical Placement Table' }).click();
+    await page.getByRole('button', { name: 'Technical placement table' }).click();
     await page.getByRole('button', { name: 'Standard', exact: true }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByRole('button', { name: '↑ Up' }).click();
@@ -676,15 +682,15 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
     );
     expect(tiltedState.blowholeFace).toBe('back');
-    await page.getByRole('button', { name: 'Seamless Wall', exact: true }).click();
+    await page.getByRole('button', { name: 'Seamless wall', exact: true }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // 2. Side-by-Side Map (via View Options): click UV face on Left Cube canvas -> click Paper Spot on Right Origami canvas -> rotate
+    // 2. Side-by-side Map (via View options): click UV face on Left Cube canvas -> click Paper Spot on Right Origami canvas -> rotate
     await page.getByLabel('Keep front face seam-free').uncheck();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-view-options').click();
-    await page.getByRole('button', { name: 'Side-by-Side', exact: true }).click();
+    await page.getByRole('button', { name: 'Side-by-side', exact: true }).click();
     await page.waitForTimeout(240);
     await expect(page.getByTestId('compare-mapper-hud')).toBeVisible();
 
@@ -709,42 +715,42 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // Spin Cube 90° around pinned paper spot + Rotate Art 90°
-    await page.getByRole('button', { name: 'Spin Cube 90°' }).click();
+    // Spin cube 90° around pinned paper spot + Rotate art 90°
+    await page.getByRole('button', { name: 'Spin cube 90°' }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await expect(page.getByTestId('compare-mapper-hud')).toContainText('90° CW');
 
-    await page.getByRole('button', { name: 'Rotate Art 90°' }).click();
+    await page.getByRole('button', { name: 'Rotate art 90°' }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-diagnostics-menu').click();
     await expect(page.getByTestId('ssim-badge')).toContainText('Orientation OK');
     await page.getByTestId('btn-diagnostics-menu').click();
 
-    // Restore upright Seamless Wall & enable Highlight Seam Slits for 2D inspector screenshot
+    // Restore upright Seamless wall & enable Highlight seam slits for 2D inspector screenshot
     await page.getByTestId('btn-diagnostics-menu').click();
-    const tableBtn = page.getByRole('button', { name: 'Technical Placement Table' });
+    const tableBtn = page.getByRole('button', { name: 'Technical placement table' });
     if ((await tableBtn.getAttribute('aria-expanded')) !== 'true') {
       await tableBtn.click();
     }
     await page.getByRole('button', { name: 'Standard', exact: true }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
-    await page.getByRole('button', { name: 'Seamless Wall', exact: true }).click();
+    await page.getByRole('button', { name: 'Seamless wall', exact: true }).click();
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-diagnostics-menu').click();
 
     await page.getByTestId('btn-view-options').click();
-    await page.getByLabel('Highlight Seam Slits').click();
+    await page.getByLabel('Highlight seam slits').click();
     await page.getByTestId('btn-view-options').click();
 
     // 3. Clean 2D Print Sheet Preview (no Inspector by default), toggle Inspect via Diagnostics
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(240);
-    await expect(page.getByText('Physical Paper Placement')).toHaveCount(0);
+    await expect(page.getByText('Physical paper placement')).toHaveCount(0);
     await expect(page.locator('.sheet-floating-pill')).toContainText(/US Letter.*300 DPI/);
     await page.getByTestId('btn-diagnostics-menu').click();
     await page.getByTestId('toggle-sheet-inspect').click();
     await page.getByTestId('btn-diagnostics-menu').click();
-    await expect(page.getByText('Physical Paper Placement')).toBeVisible();
+    await expect(page.getByText('Physical paper placement')).toBeVisible();
     await page.screenshot({ path: 'output/e2e-craft-sheet.png' });
     await page.getByTestId('btn-diagnostics-menu').click();
     await page.getByTestId('toggle-sheet-inspect').click();
@@ -814,11 +820,11 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/is-front/);
 
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
-    await expect(page.getByText('Physical Paper Placement')).toHaveCount(0);
+    await expect(page.getByText('Physical paper placement')).toHaveCount(0);
     await page.getByTestId('btn-diagnostics-menu').click();
     await page.getByTestId('toggle-sheet-inspect').click();
     await page.getByTestId('btn-diagnostics-menu').click();
-    await expect(page.getByText('Physical Paper Placement')).toBeVisible();
+    await expect(page.getByText('Physical paper placement')).toBeVisible();
     await expect(page.getByText(/Side Wall R .*LEFT/i)).toBeVisible();
     expect(errors).toEqual([]);
   });
@@ -938,16 +944,16 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     );
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(220);
-    await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
-    await expect(page.getByText('Seam & UV Region Key')).toHaveCount(0);
+    await expect(page.getByText('Flat-sheet inspector')).toHaveCount(0);
+    await expect(page.getByText('Seam & UV region key')).toHaveCount(0);
     await expect(page.locator('.sheet-floating-pill')).toContainText(/US Letter.*print.*cube.*300 DPI/);
     // Default 1-page clean sheet: pure artwork + exterior crop marks, no fold lines, duplex pill, or footer.
-    await expect(page.getByLabel('Print Fold Lines')).not.toBeChecked();
+    await expect(page.getByLabel('Print fold lines')).not.toBeChecked();
     await expect(page.getByTestId('sheet-side-back')).toHaveCount(0);
     await expect(page.getByTestId('sheet-micro-label')).toHaveCount(0);
     await page.screenshot({ path: 'output/e2e-desktop-2d.png' });
 
-    // Duplex is strictly opt-in under Advanced Print Settings.
+    // Duplex is strictly opt-in under Advanced print settings.
     await page.getByTestId('btn-advanced-print').click();
     await page.getByTestId('toggle-duplex-guide').check();
     await page.waitForTimeout(140);
@@ -1002,6 +1008,11 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByTestId('mc-block-search').fill('command');
     await page.waitForTimeout(140);
     await expect(page.getByTestId('mc-featured-grid')).toHaveCount(0);
+    const commandTile = page.getByTestId('mc-block-command_block');
+    await expect(commandTile.locator('.mc-tile-id')).toBeHidden();
+    await commandTile.hover();
+    await expect(commandTile.locator('.mc-tile-id')).toBeVisible();
+    await expect(commandTile).toHaveAttribute('title', /command_block/);
     await expect(page.getByTestId('mc-block-beacon')).toHaveCount(0);
     await page.screenshot({ path: 'output/e2e-minecraft-command-search.png' });
     await page.getByTestId('mc-block-command_block').click();
@@ -1354,20 +1365,29 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
       const expandHandle = page.getByTestId('mobile-sheet-handle');
       if ((await expandHandle.count()) > 0) {
+        const chevron = page.locator('.mobile-sheet-chevron svg');
+        await expect(page.getByTestId('guided-sidebar')).toHaveAttribute('data-mobile-snap', 'half');
+        await expect(chevron).toHaveClass(/chevron-up/);
         await expandHandle.click();
         await page.waitForTimeout(150);
-        const snapExpanded = await page
-          .getByTestId('guided-sidebar')
-          .getAttribute('data-mobile-snap');
-        expect(['expanded', 'collapsed']).toContain(snapExpanded);
+        await expect(page.getByTestId('guided-sidebar')).toHaveAttribute(
+          'data-mobile-snap',
+          'expanded',
+        );
+        await expect(chevron).toHaveClass(/chevron-down/);
         await expandHandle.click();
         await page.waitForTimeout(150);
+        await expect(page.getByTestId('guided-sidebar')).toHaveAttribute(
+          'data-mobile-snap',
+          'collapsed',
+        );
+        await expect(chevron).toHaveClass(/chevron-up/);
       }
 
       // Switch to 2D Print View on mobile -> clean full-width paper preview (no split inspector!)
       await page.getByRole('button', { name: '2D', exact: true }).click();
       await page.waitForTimeout(240);
-      await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
+      await expect(page.getByText('Flat-sheet inspector')).toHaveCount(0);
       await expect(page.locator('.sheet-paper-page')).toBeVisible();
       const sheetOverflow = await page.evaluate(
         () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -1394,14 +1414,14 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(singleRowMetrics.controlsRight).toBeLessThanOrEqual(singleRowMetrics.viewportW);
       await page.screenshot({ path: 'output/e2e-mobile-2d.png' });
 
-      // 2b. Mobile Print tab: Guide Opacity dims/disables for None crease style and Advanced panel has safe-area padding.
+      // 2b. Mobile Print tab: Guide opacity dims/disables for None crease style and Advanced panel has safe-area padding.
       await page.getByTestId('mobile-tab-print').click();
       await page.waitForTimeout(140);
       await page.getByTestId('btn-advanced-print').click();
       await expect(page.getByTestId('advanced-print-panel')).toBeVisible();
       const advancedMobile = await page.evaluate(() => {
         const panel = document.querySelector<HTMLElement>('[data-testid="advanced-print-panel"]')!;
-        const opacityInput = panel.querySelector<HTMLInputElement>('input[aria-label="Guide Opacity"]');
+        const opacityInput = panel.querySelector<HTMLInputElement>('input[aria-label="Guide opacity"]');
         const opacityRow = opacityInput?.previousElementSibling as HTMLElement | null;
         return {
           paddingBottom: parseFloat(getComputedStyle(panel).paddingBottom),

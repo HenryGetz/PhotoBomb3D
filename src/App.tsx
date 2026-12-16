@@ -55,6 +55,7 @@ import {
   type TargetTextureSource,
 } from './baker/index.ts';
 import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.ts';
+import { readCachedPresetBake, writeCachedPresetBake } from './baker/presetBakeCache.ts';
 import {
   BUILTIN_PRESETS,
   SAMPLE_PRESET_GROUPS,
@@ -111,6 +112,22 @@ import { yieldForPaintFrame } from './utils/paint.ts';
 type InputTab = 'presets' | 'cross' | 'faces' | 'equirectangular';
 type MobileSheetTab = 'artwork' | 'mapping' | 'print';
 type MobileSheetSnap = 'collapsed' | 'half' | 'expanded';
+
+function areFaceTransformsDefault(
+  transforms: Record<CubeFaceId, FaceTransformOptions>,
+): boolean {
+  return CUBE_FACE_IDS.every((face) => {
+    const t = transforms[face];
+    return (
+      t.rotateDeg === DEFAULT_FACE_TRANSFORM.rotateDeg &&
+      t.flipH === DEFAULT_FACE_TRANSFORM.flipH &&
+      t.flipV === DEFAULT_FACE_TRANSFORM.flipV &&
+      t.zoom === DEFAULT_FACE_TRANSFORM.zoom &&
+      t.panX === DEFAULT_FACE_TRANSFORM.panX &&
+      t.panY === DEFAULT_FACE_TRANSFORM.panY
+    );
+  });
+}
 
 async function loadImageElementToRgba(url: string): Promise<RgbaBuffer> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -237,7 +254,8 @@ export const App: React.FC = () => {
   const [directSheetOverride, setDirectSheetOverride] = useState<RgbaBuffer | null>(null);
 
   // Simulator & Viewport state
-  const [foldT, setFoldT] = useState<number>(5);
+  // Start flat; the first completed bake schedules the one-time intro fold to 5.
+  const [foldT, setFoldT] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [inflationMode, setInflationMode] = useState<InflationMode>('real_paper');
   const [explodeLayers, setExplodeLayers] = useState(0);
@@ -334,6 +352,7 @@ export const App: React.FC = () => {
   const presetLoadSeqRef = useRef(0);
   const foldTRef = useRef(foldT);
   const foldTweenRafRef = useRef<number | null>(null);
+  const introPlayedRef = useRef(false);
   const bakeWaitersRef = useRef<Array<() => void>>([]);
   const assetLoadingTokenRef = useRef(0);
   const hasWarmedFeaturedRef = useRef(false);
@@ -389,7 +408,7 @@ export const App: React.FC = () => {
   );
 
   const animateFoldTo = useCallback(
-    (target: number) => {
+    (target: number, durationOverride?: number) => {
       cancelFoldTween();
       const start = foldTRef.current;
       const delta = target - start;
@@ -398,7 +417,7 @@ export const App: React.FC = () => {
         setFoldT(target);
         return;
       }
-      const duration = Math.min(700, 260 + Math.abs(delta) * 95);
+      const duration = durationOverride ?? Math.min(700, 260 + Math.abs(delta) * 95);
       const startTime = performance.now();
       const easeInOutCubic = (x: number) =>
         x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
@@ -566,6 +585,48 @@ export const App: React.FC = () => {
     panoRaw,
     panoRot,
     transformedFacesForNet,
+    blowholeFace,
+    poleRollDeg,
+    effectiveSamplingMode,
+  ]);
+
+  // Deterministic cache key for the default Super Mario ? Block preview bake.
+  // Only matches untouched procedural faces + default transforms at identical bake settings.
+  const presetBakeCacheKey = useMemo<string | null>(() => {
+    if (
+      inputTab !== 'presets' ||
+      activePreset !== 'mario_question_block' ||
+      activeMinecraftBlock !== null ||
+      directSheetOverride !== null ||
+      activeSource?.mode !== 'cube'
+    ) {
+      return null;
+    }
+    if (rawFaces !== generateMarioQuestionBlockFaces(256)) return null;
+    if (!areFaceTransformsDefault(faceTransforms)) return null;
+
+    return [
+      'v=1',
+      `res=${previewBakeResolution}`,
+      `sheet=${printLayout.sheetMm.toFixed(4)}`,
+      `bleed=${bleedMm}`,
+      `ss=${previewSupersample}`,
+      `bh=${blowholeFace}`,
+      `roll=${poleRollDeg}`,
+      `sample=${effectiveSamplingMode}`,
+    ].join('&');
+  }, [
+    inputTab,
+    activePreset,
+    activeMinecraftBlock,
+    directSheetOverride,
+    activeSource,
+    rawFaces,
+    faceTransforms,
+    previewBakeResolution,
+    printLayout.sheetMm,
+    bleedMm,
+    previewSupersample,
     blowholeFace,
     poleRollDeg,
     effectiveSamplingMode,
@@ -891,12 +952,29 @@ export const App: React.FC = () => {
 
     const reqId = ++bakeReqIdRef.current;
     setIsBaking(true);
+    let cancelled = false;
+
+    const scheduleIntroFold = () => {
+      if (introPlayedRef.current) return;
+      introPlayedRef.current = true;
+      // Wait two frames after the bake lands so the textured flat sheet paints once
+      // before the eased fold-to-cube intro tween begins.
+      foldTweenRafRef.current = requestAnimationFrame(() => {
+        foldTweenRafRef.current = requestAnimationFrame(() => {
+          foldTweenRafRef.current = null;
+          if (cancelled || reqId !== bakeReqIdRef.current) return;
+          if (foldTRef.current > 0.05) return;
+          animateFoldTo(5, 1500);
+        });
+      });
+    };
 
     const handleComplete = (res: BakeResult) => {
-      if (reqId !== bakeReqIdRef.current) return;
+      if (cancelled || reqId !== bakeReqIdRef.current) return;
       setBakeResult(res);
       setAuditReport(res.audit);
       setIsBaking(false);
+      scheduleIntroFold();
 
       // Compute expected 6 cube faces + forward-folded verification metrics
       const simFolded = renderForwardCubeFaces(res.sheet, 128);
@@ -956,36 +1034,61 @@ export const App: React.FC = () => {
       resolveBakeWaiters();
     };
 
-    if (typeof Worker !== 'undefined') {
-      if (!workerRef.current) {
-        workerRef.current = new Worker(new URL('./baker/bakeWorker.ts', import.meta.url), {
-          type: 'module',
-        });
+    const runBake = async () => {
+      if (presetBakeCacheKey) {
+        const cached = await readCachedPresetBake(presetBakeCacheKey);
+        if (cancelled || reqId !== bakeReqIdRef.current) return;
+        if (cached) {
+          handleComplete(cached);
+          return;
+        }
       }
-      const w = workerRef.current;
-      w.onmessage = (ev: MessageEvent<BakeWorkerResponse>) => {
-        handleComplete(ev.data.result);
-      };
-      const req: BakeWorkerRequest = {
-        id: reqId,
-        source: activeSource,
-        options: {
+      if (cancelled || reqId !== bakeReqIdRef.current) return;
+
+      if (typeof Worker !== 'undefined') {
+        if (!workerRef.current) {
+          workerRef.current = new Worker(new URL('./baker/bakeWorker.ts', import.meta.url), {
+            type: 'module',
+          });
+        }
+        const w = workerRef.current;
+        w.onmessage = (ev: MessageEvent<BakeWorkerResponse>) => {
+          if (cancelled || ev.data.id !== reqId || reqId !== bakeReqIdRef.current) return;
+          const res = ev.data.result;
+          if (presetBakeCacheKey) {
+            void writeCachedPresetBake(presetBakeCacheKey, res);
+          }
+          handleComplete(res);
+        };
+        const req: BakeWorkerRequest = {
+          id: reqId,
+          source: activeSource,
+          options: {
+            resolution: previewBakeResolution,
+            sheetSizeMm: printLayout.sheetMm,
+            bleedMm,
+            supersample: previewSupersample,
+          },
+        };
+        w.postMessage(req);
+      } else {
+        const res = bakeWaterbombSheet(activeSource, {
           resolution: previewBakeResolution,
           sheetSizeMm: printLayout.sheetMm,
           bleedMm,
           supersample: previewSupersample,
-        },
-      };
-      w.postMessage(req);
-    } else {
-      const res = bakeWaterbombSheet(activeSource, {
-        resolution: previewBakeResolution,
-        sheetSizeMm: printLayout.sheetMm,
-        bleedMm,
-        supersample: previewSupersample,
-      });
-      handleComplete(res);
-    }
+        });
+        if (presetBakeCacheKey) {
+          void writeCachedPresetBake(presetBakeCacheKey, res);
+        }
+        handleComplete(res);
+      }
+    };
+    void runBake();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     activeSource,
     directSheetOverride,
@@ -993,6 +1096,8 @@ export const App: React.FC = () => {
     printLayout.sheetMm,
     bleedMm,
     previewSupersample,
+    presetBakeCacheKey,
+    animateFoldTo,
     resolveBakeWaiters,
   ]);
 
@@ -1180,6 +1285,25 @@ export const App: React.FC = () => {
     if (!slotAssignments || !selectedTargetFace) return null;
     return slotAssignments.find((s) => s.targetFace === selectedTargetFace) ?? null;
   }, [slotAssignments, selectedTargetFace]);
+
+  // Ease the camera from wide flat-sheet framing (t=0) through triangle base (t=1)
+  // and diamond (t=2) to normal cube framing (t>=3) so every intro fold stage fits
+  // fully inside the viewport instead of starting cropped.
+  const effectiveFramingZoom = useMemo(() => {
+    const baseZoom = isMobileViewport ? 0.93 : 1;
+    if (viewportMode !== 'simulator' || guidedMapStep !== null) return baseZoom;
+    const smooth = (x: number) => {
+      const c = Math.max(0, Math.min(1, x));
+      return c * c * (3 - 2 * c);
+    };
+    let factor: number;
+    if (foldT <= 1) factor = 0.42;
+    else if (foldT <= 2) factor = 0.42 + 0.38 * smooth(foldT - 1);
+    else if (foldT <= 3) factor = 0.8 + 0.1 * smooth(foldT - 2);
+    else if (foldT <= 4) factor = 0.9 + 0.04 * smooth(foldT - 3);
+    else factor = 0.94 + 0.06 * smooth(foldT - 4);
+    return baseZoom * factor;
+  }, [isMobileViewport, viewportMode, guidedMapStep, foldT]);
 
   const highlightedPhysicalSlot = useMemo(() => {
     if (selectedPhysicalSlot) return selectedPhysicalSlot;
@@ -1653,7 +1777,7 @@ export const App: React.FC = () => {
     } else {
       setRawFaces((prev) => ({ ...prev, [face]: buf }));
     }
-    setUploadedLabel('Custom 6 Faces');
+    setUploadedLabel('Custom 6 faces');
   };
 
   const handleSmartDropFiles = useCallback(async (fileList: FileList | readonly File[]) => {
@@ -1757,20 +1881,13 @@ export const App: React.FC = () => {
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand-mark" aria-hidden="true">
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.75"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12 2.5 20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" />
-              <path d="M3.5 7.25 12 12l8.5-4.75" />
-              <path d="M12 12v9.5" />
-            </svg>
+            <img
+              src={`${import.meta.env.BASE_URL}photo-bomb-3d.svg`}
+              alt=""
+              className="brand-logo"
+              width={26}
+              height={26}
+            />
           </div>
           <div className="brand-title">PhotoBomb3D</div>
         </div>
@@ -1809,12 +1926,12 @@ export const App: React.FC = () => {
             title="View PhotoBomb3D on GitHub"
             data-testid="link-github"
           >
-            <Github size={15} aria-hidden="true" />
+            <Github size={16} aria-hidden="true" />
           </a>
           <div className="popover-wrap">
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm diagnostics-trigger"
               onClick={() => {
                 setShowViewOptionsPopover(false);
                 setShowDiagnosticsPopover((v) => !v);
@@ -1822,22 +1939,21 @@ export const App: React.FC = () => {
               aria-expanded={showDiagnosticsPopover}
               aria-label="Diagnostics"
               data-testid="btn-diagnostics-menu"
-              title="Diagnostics, Side-by-Side Compare, and Calibration Sheet"
+              title="Diagnostics"
             >
-              <MoreHorizontal size={14} />
-              <span className="label-desktop">Diagnostics</span>
+              <MoreHorizontal size={15} />
             </button>
 
             {showDiagnosticsPopover && (
               <div
-                className="popover-panel"
+                className="popover-panel diagnostics-popover"
                 data-testid="diagnostics-popover"
                 style={{ maxHeight: 'calc(100dvh - 70px)', overflowY: 'auto' }}
               >
-                <div className="section-title">Verification Telemetry</div>
+                <div className="section-title">Verification telemetry</div>
                 <span className="badge badge-ok" data-testid="audit-badge">
                   <CheckCircle2 size={13} />
-                  Front {auditReport.overallFrontCoveragePct.toFixed(1)}% · Back Exposed{' '}
+                  Front {auditReport.overallFrontCoveragePct.toFixed(1)}% · Back{' '}
                   {auditReport.overallBackExposurePct.toFixed(2)}%
                 </span>
                 {verificationReport && (
@@ -1865,7 +1981,7 @@ export const App: React.FC = () => {
                       setShowDiagnosticsPopover(false);
                     }}
                   >
-                    Side-by-Side Map &amp; Diff
+                    Side-by-side map &amp; diff
                   </button>
                   <button
                     type="button"
@@ -1878,7 +1994,7 @@ export const App: React.FC = () => {
                     data-testid="btn-load-calibration"
                   >
                     <Box size={13} />
-                    Load Calibration Cube
+                    Load calibration cube
                   </button>
                   <button
                     type="button"
@@ -1892,11 +2008,11 @@ export const App: React.FC = () => {
                     data-testid="btn-print-calibration"
                   >
                     <Printer size={13} />
-                    Print Calibration Cube
+                    Print calibration cube
                   </button>
                   <label className="field-row" style={{ cursor: 'pointer', paddingTop: 2 }}>
                     <span className="field-label" style={{ color: 'var(--text)' }}>
-                      Inspect 2D Sheet UV Regions
+                      Inspect 2D sheet UV regions
                     </span>
                     <input
                       type="checkbox"
@@ -1914,7 +2030,7 @@ export const App: React.FC = () => {
                   aria-expanded={showDiagnosticsSheetKey}
                   data-testid="btn-diagnostics-sheet-inspector"
                 >
-                  <span>Flat-Sheet UV &amp; Slot Key</span>
+                  <span>Flat-sheet UV &amp; slot key</span>
                   {showDiagnosticsSheetKey ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 </button>
 
@@ -1933,7 +2049,7 @@ export const App: React.FC = () => {
                       onClick={() => setShowFaceMappingDetails((v) => !v)}
                       aria-expanded={showFaceMappingDetails}
                     >
-                      <span>Technical Placement Table</span>
+                      <span>Technical placement table</span>
                       {showFaceMappingDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     </button>
 
@@ -1967,7 +2083,7 @@ export const App: React.FC = () => {
                               setSelectedPhysicalSlot(null);
                             }}
                           >
-                            Seamless Wall
+                            Seamless wall
                           </button>
                           <button
                             type="button"
@@ -1984,7 +2100,7 @@ export const App: React.FC = () => {
                               setSelectedPhysicalSlot(null);
                             }}
                           >
-                            Top Center
+                            Top center
                           </button>
                         </div>
 
@@ -2318,7 +2434,7 @@ export const App: React.FC = () => {
               onClick={() => setShowArtworkTuneDrawer((v) => !v)}
               aria-expanded={showArtworkTuneDrawer}
             >
-              <span>Adjust Input Layout</span>
+              <span>Adjust input layout</span>
               {showArtworkTuneDrawer ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
 
@@ -2330,21 +2446,21 @@ export const App: React.FC = () => {
                     className={`tab-btn ${inputTab === 'cross' ? 'active' : ''}`}
                     onClick={() => setInputTab('cross')}
                   >
-                    Cross Net
+                    Cross net
                   </button>
                   <button
                     type="button"
                     className={`tab-btn ${inputTab === 'faces' ? 'active' : ''}`}
                     onClick={() => setInputTab('faces')}
                   >
-                    6 Faces
+                    6 faces
                   </button>
                   <button
                     type="button"
                     className={`tab-btn ${inputTab === 'equirectangular' ? 'active' : ''}`}
                     onClick={() => setInputTab('equirectangular')}
                   >
-                    360° Map
+                    360° map
                   </button>
                 </div>
 
@@ -2361,18 +2477,18 @@ export const App: React.FC = () => {
                       />
                     )}
                     <div className="field-row">
-                      <span className="field-label">Net Layout</span>
+                      <span className="field-label">Net layout</span>
                       <select
                         value={crossLayout}
                         onChange={(e) => setCrossLayout(e.target.value as 'auto' | CrossNetLayout)}
                       >
-                        <option value="auto">Auto-Detect</option>
+                        <option value="auto">Auto-detect</option>
                         <option value="4x3">4×3 Horizontal</option>
                         <option value="3x4">3×4 Vertical</option>
                       </select>
                     </div>
                     <div className="field-row">
-                      <span className="field-label">Cell Trim Inset</span>
+                      <span className="field-label">Cell trim inset</span>
                       <span className="field-val">{crossInsetPct.toFixed(2)}%</span>
                     </div>
                     <input
@@ -2384,7 +2500,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setCrossInsetPct(Number(e.target.value))}
                     />
                     <div className="field-row">
-                      <span className="field-label">Grid Scale</span>
+                      <span className="field-label">Grid scale</span>
                       <span className="field-val">{crossScale.toFixed(3)}×</span>
                     </div>
                     <input
@@ -2396,7 +2512,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setCrossScale(Number(e.target.value))}
                     />
                     <div className="field-row">
-                      <span className="field-label">Grid Offset X / Y</span>
+                      <span className="field-label">Grid offset X / Y</span>
                       <span className="field-val">
                         {(crossOffsetX * 100).toFixed(1)}% / {(crossOffsetY * 100).toFixed(1)}%
                       </span>
@@ -2408,7 +2524,7 @@ export const App: React.FC = () => {
                         max={0.1}
                         step={0.005}
                         value={crossOffsetX}
-                        aria-label="Cross Grid Offset X"
+                        aria-label="Cross grid offset X"
                         onChange={(e) => setCrossOffsetX(Number(e.target.value))}
                       />
                       <input
@@ -2417,7 +2533,7 @@ export const App: React.FC = () => {
                         max={0.1}
                         step={0.005}
                         value={crossOffsetY}
-                        aria-label="Cross Grid Offset Y"
+                        aria-label="Cross grid offset Y"
                         onChange={(e) => setCrossOffsetY(Number(e.target.value))}
                       />
                     </div>
@@ -2614,7 +2730,7 @@ export const App: React.FC = () => {
                     title="Place this face onto the front viewing surface"
                     onClick={() => handleSetFrontFace(activeFace)}
                   >
-                    Set Front
+                    Set front
                   </button>
                   <button
                     type="button"
@@ -2646,7 +2762,7 @@ export const App: React.FC = () => {
                       }
                       data-testid="btn-pick-faces"
                     >
-                      Pick Faces
+                      Pick faces
                     </button>
                     <label
                       className="btn btn-sm"
@@ -2678,7 +2794,7 @@ export const App: React.FC = () => {
                     }
                     data-testid="btn-pick-faces"
                   >
-                    Pick Faces
+                    Pick faces
                   </button>
                 )}
 
@@ -2718,15 +2834,15 @@ export const App: React.FC = () => {
                   className="field-row"
                   title="Choose which face has the small paper inflation hole (hidden on the bottom by default)"
                 >
-                  <span className="field-label">Blowhole Placement</span>
+                  <span className="field-label">Blowhole placement</span>
                   <select
-                    aria-label="Blowhole Placement"
+                    aria-label="Blowhole placement"
                     value={blowholeFace}
                     onChange={(e) => applyBlowholePlacement(e.target.value as CubeFaceId)}
                   >
                     {CUBE_FACE_IDS.map((f) => (
                       <option key={f} value={f}>
-                        {f.charAt(0).toUpperCase() + f.slice(1)} {f === 'bottom' ? '(Default)' : ''}
+                        {f.charAt(0).toUpperCase() + f.slice(1)} {f === 'bottom' ? '(default)' : ''}
                       </option>
                     ))}
                   </select>
@@ -2867,7 +2983,7 @@ export const App: React.FC = () => {
                               }))
                             }
                           >
-                            Reset Face
+                            Reset face
                           </button>
                         </div>
                       </div>
@@ -2879,7 +2995,7 @@ export const App: React.FC = () => {
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {directSheetOverride
                   ? 'Pre-baked origami sheet loaded directly.'
-                  : 'Use Adjust Input Layout above to rotate the 360° sphere.'}
+                  : 'Use Adjust input layout above to rotate the 360° sphere.'}
               </div>
             )}
           </div>
@@ -2895,7 +3011,7 @@ export const App: React.FC = () => {
             </div>
 
             <div className="field-row">
-              <span className="field-label">Paper Size</span>
+              <span className="field-label">Paper size</span>
               <div className="segmented">
                 <button
                   type="button"
@@ -2918,7 +3034,7 @@ export const App: React.FC = () => {
 
             <label className="field-row" style={{ cursor: 'pointer' }}>
               <span className="field-label" style={{ color: 'var(--text)' }}>
-                Print Fold Lines
+                Print fold lines
               </span>
               <input
                 type="checkbox"
@@ -2934,7 +3050,7 @@ export const App: React.FC = () => {
               onClick={() => setShowAdvancedPrint((v) => !v)}
               aria-expanded={showAdvancedPrint}
             >
-              <span>Advanced Print Settings</span>
+              <span>Advanced print settings</span>
               {showAdvancedPrint ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
 
@@ -2953,7 +3069,7 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="field-row">
-                  <span className="field-label">Safe Margin</span>
+                  <span className="field-label">Safe margin</span>
                   <span className="field-val">{marginMm.toFixed(1)} mm</span>
                 </div>
                 <input
@@ -2966,7 +3082,7 @@ export const App: React.FC = () => {
                 />
 
                 <div className="field-row">
-                  <span className="field-label">Seam &amp; Pocket Bleed</span>
+                  <span className="field-label">Seam &amp; pocket bleed</span>
                   <span className="field-val">{bleedMm.toFixed(1)} mm</span>
                 </div>
                 <input
@@ -2979,20 +3095,20 @@ export const App: React.FC = () => {
                 />
 
                 <div className="field-row">
-                  <span className="field-label">Crease Guide Style</span>
+                  <span className="field-label">Crease guide style</span>
                   <select
                     value={creaseStyle}
                     onChange={(e) => setCreaseStyle(e.target.value as CreaseGuideStyle)}
                   >
-                    <option value="none">None (Crop Marks Only)</option>
-                    <option value="ticks">Edge Ticks Only</option>
-                    <option value="subtle">Subtle Creases</option>
-                    <option value="full">Full M/V Dashed</option>
+                    <option value="none">None (crop marks only)</option>
+                    <option value="ticks">Edge ticks only</option>
+                    <option value="subtle">Subtle creases</option>
+                    <option value="full">Full M/V dashed</option>
                   </select>
                 </div>
 
                 <div className={`field-row ${creaseStyle === 'none' ? 'is-disabled' : ''}`}>
-                  <span className="field-label">Guide Opacity</span>
+                  <span className="field-label">Guide opacity</span>
                   <span className="field-val">{Math.round(creaseOpacity * 100)}%</span>
                 </div>
                 <input
@@ -3003,12 +3119,12 @@ export const App: React.FC = () => {
                   step={0.05}
                   value={creaseOpacity}
                   disabled={creaseStyle === 'none'}
-                  aria-label="Guide Opacity"
+                  aria-label="Guide opacity"
                   onChange={(e) => setCreaseOpacity(Number(e.target.value))}
                 />
 
                 <div className="field-row">
-                  <span className="field-label">Preview Sampling</span>
+                  <span className="field-label">Preview sampling</span>
                   <select
                     value={previewSupersample}
                     onChange={(e) => setPreviewSupersample(Number(e.target.value) as 1 | 2)}
@@ -3019,7 +3135,7 @@ export const App: React.FC = () => {
                 </div>
 
                 <label className="field-row" style={{ cursor: 'pointer' }}>
-                  <span className="field-label">Crisp Pixel Art Scaling</span>
+                  <span className="field-label">Crisp pixel art scaling</span>
                   <input
                     type="checkbox"
                     checked={effectiveSamplingMode === 'pixel'}
@@ -3030,7 +3146,7 @@ export const App: React.FC = () => {
                 </label>
 
                 <label className="field-row" style={{ cursor: 'pointer' }}>
-                  <span className="field-label">Duplex Page 2 Back-Side Guide</span>
+                  <span className="field-label">Duplex page 2 back-side guide</span>
                   <input
                     type="checkbox"
                     data-testid="toggle-duplex-guide"
@@ -3040,7 +3156,7 @@ export const App: React.FC = () => {
                 </label>
 
                 <label className="field-row" style={{ cursor: 'pointer' }}>
-                  <span className="field-label">Print Micro-Label</span>
+                  <span className="field-label">Print micro-label</span>
                   <input
                     type="checkbox"
                     data-testid="toggle-margin-label"
@@ -3118,7 +3234,7 @@ export const App: React.FC = () => {
               <div className="viewport-drop-overlay">Drop image onto the origami cube</div>
             )}
 
-            {/* Top-Right View Options Popover (closed by default) */}
+            {/* Top-Right View options Popover (closed by default) */}
             {viewportMode !== 'sheet' && (
               <div
                 className="popover-wrap"
@@ -3136,13 +3252,13 @@ export const App: React.FC = () => {
                   aria-expanded={showViewOptionsPopover}
                 >
                   <SlidersHorizontal size={12} />
-                  <span>View Options</span>
+                  <span>View options</span>
                   <ChevronDown size={12} />
                 </button>
 
                 {showViewOptionsPopover && (
                   <div className="popover-panel" data-testid="view-options-popover">
-                    <div className="section-title">Paper Render Style</div>
+                    <div className="section-title">Paper render style</div>
                     <div
                       className="segmented"
                       style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)' }}
@@ -3153,7 +3269,7 @@ export const App: React.FC = () => {
                         style={{ padding: '4px 4px', fontSize: 11 }}
                         onClick={() => setInflationMode('real_paper')}
                       >
-                        Real Paper
+                        Real paper
                       </button>
                       <button
                         type="button"
@@ -3161,7 +3277,7 @@ export const App: React.FC = () => {
                         style={{ padding: '4px 4px', fontSize: 11 }}
                         onClick={() => setInflationMode('balloon')}
                       >
-                        Soft Balloon
+                        Soft balloon
                       </button>
                       <button
                         type="button"
@@ -3169,7 +3285,7 @@ export const App: React.FC = () => {
                         style={{ padding: '4px 4px', fontSize: 11 }}
                         onClick={() => setInflationMode('crisp')}
                       >
-                        Crisp Cube
+                        Crisp cube
                       </button>
                     </div>
 
@@ -3177,7 +3293,7 @@ export const App: React.FC = () => {
                       Overlays
                     </div>
                     <label className="field-row" style={{ cursor: 'pointer' }}>
-                      <span className="field-label">Crease Lines</span>
+                      <span className="field-label">Crease lines</span>
                       <input
                         type="checkbox"
                         checked={showCreases3D}
@@ -3185,7 +3301,7 @@ export const App: React.FC = () => {
                       />
                     </label>
                     <label className="field-row" style={{ cursor: 'pointer' }}>
-                      <span className="field-label">Highlight Seam Slits</span>
+                      <span className="field-label">Highlight seam slits</span>
                       <input
                         type="checkbox"
                         checked={showSeamMap}
@@ -3193,7 +3309,7 @@ export const App: React.FC = () => {
                       />
                     </label>
                     <label className="field-row" style={{ cursor: 'pointer' }}>
-                      <span className="field-label">UV Region Colors</span>
+                      <span className="field-label">UV region colors</span>
                       <input
                         type="checkbox"
                         checked={showUvOverlay}
@@ -3201,7 +3317,7 @@ export const App: React.FC = () => {
                       />
                     </label>
                     <label className="field-row" style={{ cursor: 'pointer' }}>
-                      <span className="field-label">X-Ray Transparency</span>
+                      <span className="field-label">X-ray transparency</span>
                       <input
                         type="checkbox"
                         checked={xrayMode}
@@ -3209,7 +3325,7 @@ export const App: React.FC = () => {
                       />
                     </label>
                     <label className="field-row" style={{ cursor: 'pointer' }}>
-                      <span className="field-label">Studio Floor Grid</span>
+                      <span className="field-label">Studio floor grid</span>
                       <input
                         type="checkbox"
                         checked={showGrid3D}
@@ -3218,7 +3334,7 @@ export const App: React.FC = () => {
                     </label>
 
                     <div className="field-row" style={{ marginTop: 2 }}>
-                      <span className="field-label">Explode Layers</span>
+                      <span className="field-label">Explode layers</span>
                       <span className="field-val">{Math.round(explodeLayers * 100)}%</span>
                     </div>
                     <input
@@ -3233,7 +3349,7 @@ export const App: React.FC = () => {
                     {viewportMode === 'compare' && (
                       <>
                         <label className="field-row" style={{ cursor: 'pointer' }}>
-                          <span className="field-label">Sync Split Cameras</span>
+                          <span className="field-label">Sync split cameras</span>
                           <input
                             type="checkbox"
                             checked={syncCompareCameras}
@@ -3241,7 +3357,7 @@ export const App: React.FC = () => {
                           />
                         </label>
                         <label className="field-row" style={{ cursor: 'pointer' }}>
-                          <span className="field-label">Diff Heatmap</span>
+                          <span className="field-label">Diff heatmap</span>
                           <input
                             type="checkbox"
                             checked={showDiffHeatmap}
@@ -3258,7 +3374,7 @@ export const App: React.FC = () => {
                         onClick={() => viewerCtrlRef.current?.resetCamera()}
                       >
                         <RotateCcw size={11} />
-                        Reset View
+                        Reset view
                       </button>
                       <button
                         type="button"
@@ -3269,7 +3385,7 @@ export const App: React.FC = () => {
                           setShowViewOptionsPopover(false);
                         }}
                       >
-                        Side-by-Side
+                        Side-by-side
                       </button>
                     </div>
                   </div>
@@ -3348,7 +3464,7 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {/* Calm Top-Left Hint or Side-by-Side Header Chips */}
+              {/* Calm Top-Left Hint or Side-by-side Header Chips */}
               <div className="viewport-overlay-labels viewport-overlay-labels--inset">
                 {viewportMode === 'compare' ? (
                   <>
@@ -3456,7 +3572,7 @@ export const App: React.FC = () => {
                     onClick={handleCycleCubeInSlot90}
                   >
                     <RotateCw size={11} />
-                    Spin Cube 90°
+                    Spin cube 90°
                   </button>
                   <button
                     type="button"
@@ -3465,7 +3581,7 @@ export const App: React.FC = () => {
                     onClick={handleRotateSelectedArt90}
                   >
                     <RotateCw size={11} />
-                    Rotate Art 90°
+                    Rotate art 90°
                   </button>
                 </div>
               )}
@@ -3503,7 +3619,7 @@ export const App: React.FC = () => {
                         : null,
                   samplingMode: effectiveSamplingMode,
                   framingShiftPx: isMobileViewport && viewportMode !== 'compare' ? 67 : 0,
-                  framingZoom: isMobileViewport ? 0.93 : 1,
+                  framingZoom: effectiveFramingZoom,
                 }}
                 interactions={{
                   onSelectTargetFace: handleSelectTargetFace,
@@ -3555,7 +3671,7 @@ export const App: React.FC = () => {
                   >
                     {isPlaying ? <Pause size={12} /> : <Play size={12} />}
                   </button>
-                  <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  <span className="fold-endpoint-label">
                     Flat
                   </span>
                   <input
@@ -3564,14 +3680,14 @@ export const App: React.FC = () => {
                     max={5}
                     step={0.01}
                     value={foldT}
-                    aria-label="Fold Progress"
+                    aria-label="Fold progress"
                     onChange={(e) => {
                       setIsPlaying(false);
                       setFoldTImmediate(Number(e.target.value));
                     }}
                     data-testid="fold-slider"
                   />
-                  <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  <span className="fold-endpoint-label">
                     Inflated
                   </span>
                 </div>

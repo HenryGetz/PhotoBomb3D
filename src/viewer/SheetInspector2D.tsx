@@ -365,7 +365,7 @@ export const FlatSheetDiagnosticsPanel: React.FC<FlatSheetDiagnosticsPanelProps>
   slotAssignments,
 }) => (
   <div className="legend-panel sheet-diagnostics-panel" data-testid="flat-sheet-diagnostics-panel">
-    <div className="section-title">Flat-Sheet Inspector</div>
+    <div className="section-title">Flat-sheet inspector</div>
     {sheetLabel && (
       <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{sheetLabel}</div>
     )}
@@ -373,7 +373,7 @@ export const FlatSheetDiagnosticsPanel: React.FC<FlatSheetDiagnosticsPanelProps>
     {slotAssignments && slotAssignments.length > 0 && (
       <>
         <div className="section-title" style={{ marginTop: 6 }}>
-          Physical Paper Placement
+          Physical paper placement
         </div>
         <div className="sheet-slot-list">
           {slotAssignments.map((slot) => (
@@ -398,7 +398,7 @@ export const FlatSheetDiagnosticsPanel: React.FC<FlatSheetDiagnosticsPanelProps>
     )}
 
     <div className="section-title" style={{ marginTop: 6 }}>
-      Seam &amp; UV Region Key
+      Seam &amp; UV region key
     </div>
     {UV_REGION_KEY_ITEMS.map((item) => (
       <div key={item.label} className="legend-item">

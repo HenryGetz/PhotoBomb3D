@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="public/photo-bomb-3d.svg" alt="PhotoBomb3D origami cube icon" width="88" height="88" />
+
 # PhotoBomb3D
 
 **Turn any photo into an origami waterbomb.**

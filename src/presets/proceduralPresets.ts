@@ -173,17 +173,56 @@ function renderPixelGrid16(
   faceSize: number,
   samplePixel: (gx: number, gy: number) => Rgb,
 ): RgbaBuffer {
-  const data = new Uint8ClampedArray(faceSize * faceSize * 4);
-  for (let row = 0; row < faceSize; row++) {
-    const gy = Math.min(15, Math.floor((row * 16) / faceSize));
-    for (let col = 0; col < faceSize; col++) {
-      const gx = Math.min(15, Math.floor((col * 16) / faceSize));
+  // Evaluate the 16x16 source grid once, then fill output pixels from the palette.
+  // Avoids ~250k callback calls/allocations per 256px face during startup/preset swaps.
+  const palette = new Uint8Array(16 * 16 * 3);
+  for (let gy = 0; gy < 16; gy++) {
+    for (let gx = 0; gx < 16; gx++) {
       const [r, g, b] = samplePixel(gx, gy);
-      const idx = (row * faceSize + col) * 4;
-      data[idx] = r;
-      data[idx + 1] = g;
-      data[idx + 2] = b;
-      data[idx + 3] = 255;
+      const p = (gy * 16 + gx) * 3;
+      palette[p] = r;
+      palette[p + 1] = g;
+      palette[p + 2] = b;
+    }
+  }
+
+  const rowBytes = faceSize * 4;
+  const data = new Uint8ClampedArray(rowBytes * faceSize);
+  const scale = faceSize / 16;
+  if (Number.isInteger(scale) && scale >= 1) {
+    const cell = scale;
+    for (let gy = 0; gy < 16; gy++) {
+      for (let gx = 0; gx < 16; gx++) {
+        const p = (gy * 16 + gx) * 3;
+        const r = palette[p]!;
+        const g = palette[p + 1]!;
+        const b = palette[p + 2]!;
+        const startCol = gx * cell;
+        const startRow = gy * cell;
+        for (let dy = 0; dy < cell; dy++) {
+          let idx = (startRow + dy) * rowBytes + startCol * 4;
+          const end = idx + cell * 4;
+          for (; idx < end; idx += 4) {
+            data[idx] = r;
+            data[idx + 1] = g;
+            data[idx + 2] = b;
+            data[idx + 3] = 255;
+          }
+        }
+      }
+    }
+  } else {
+    for (let row = 0; row < faceSize; row++) {
+      const gy = Math.min(15, Math.floor((row * 16) / faceSize));
+      for (let col = 0; col < faceSize; col++) {
+        const gx = Math.min(15, Math.floor((col * 16) / faceSize));
+        const p = (gy * 16 + gx) * 3;
+        const idx = row * rowBytes + col * 4;
+        data[idx] = palette[p]!;
+        data[idx + 1] = palette[p + 1]!;
+        data[idx + 2] = palette[p + 2]!;
+        data[idx + 3] = 255;
+      }
     }
   }
   return { width: faceSize, height: faceSize, data };
@@ -264,7 +303,12 @@ function sampleMarioBaseRim(gx: number, gy: number, isBottom = false): Rgb {
  * Generates an authentic 16x16 pixel-art Super Mario ? Block across all 6 faces
  * with integer nearest-neighbor upscaling so pixel boundaries remain razor sharp.
  */
+const marioQuestionBlockFaceCache = new Map<number, CubeTextureFaces>();
+
 export function generateMarioQuestionBlockFaces(faceSize = 256): CubeTextureFaces {
+  const cached = marioQuestionBlockFaceCache.get(faceSize);
+  if (cached) return cached;
+
   const makeSide = (): RgbaBuffer =>
     renderPixelGrid16(faceSize, (gx, gy) => {
       const hasQ = QUESTION_GLYPH_16[gy]?.[gx] === '#';
@@ -291,7 +335,7 @@ export function generateMarioQuestionBlockFaces(faceSize = 256): CubeTextureFace
       return base;
     });
 
-  return {
+  const faces: CubeTextureFaces = {
     front: makeSide(),
     back: makeSide(),
     left: makeSide(),
@@ -299,6 +343,8 @@ export function generateMarioQuestionBlockFaces(faceSize = 256): CubeTextureFace
     top: makePlate(false),
     bottom: makePlate(true),
   };
+  marioQuestionBlockFaceCache.set(faceSize, faces);
+  return faces;
 }
 
 // ============================================================================
@@ -323,7 +369,12 @@ function hashBrickPixel(gx: number, gy: number, salt: number): number {
  * 4 staggered terracotta courses with dark 1px mortar seams, variation per brick,
  * and subtle top-left highlight shading on every brick.
  */
+const marioBrickBlockFaceCache = new Map<number, CubeTextureFaces>();
+
 export function generateMarioBrickBlockFaces(faceSize = 256): CubeTextureFaces {
+  const cached = marioBrickBlockFaceCache.get(faceSize);
+  if (cached) return cached;
+
   const makeFace = (): RgbaBuffer =>
     renderPixelGrid16(faceSize, (gx, gy) => {
       const course = Math.floor(gy / 4);
@@ -347,7 +398,7 @@ export function generateMarioBrickBlockFaces(faceSize = 256): CubeTextureFaces {
       return base;
     });
 
-  return {
+  const faces: CubeTextureFaces = {
     top: makeFace(),
     bottom: makeFace(),
     front: makeFace(),
@@ -355,6 +406,8 @@ export function generateMarioBrickBlockFaces(faceSize = 256): CubeTextureFaces {
     left: makeFace(),
     right: makeFace(),
   };
+  marioBrickBlockFaceCache.set(faceSize, faces);
+  return faces;
 }
 
 // ============================================================================

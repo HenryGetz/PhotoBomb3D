@@ -217,6 +217,8 @@ export class WaterbombViewerController {
   private keyLight: THREE.DirectionalLight | null = null;
   private rafId = 0;
   private needsRender = true;
+  private stageCameraLocked = false;
+  private stageCameraActive = false;
   private currentOptions: SceneOptions = {
     t: 5,
     inflationMode: 'real_paper',
@@ -271,6 +273,10 @@ export class WaterbombViewerController {
     };
     this.controlsMain.addEventListener('change', () => {
       this.needsRender = true;
+    });
+    this.controlsMain.addEventListener('start', () => {
+      // User grabbed orbit/zoom: stop automatic intro stage framing.
+      this.stageCameraLocked = true;
     });
 
     this.controlsRef = new OrbitControls(this.cameraRef, this.renderer.domElement);
@@ -692,6 +698,7 @@ export class WaterbombViewerController {
       }
     }
     const effectiveT = opts.guidedMode ? 5 : opts.t;
+    this.applyStageCameraFraming(effectiveT);
     const meshState = evaluateFoldMesh(effectiveT, {
       inflationMode: opts.inflationMode,
       explodeLayers: opts.explodeLayers,
@@ -1276,18 +1283,60 @@ export class WaterbombViewerController {
     }
   }
 
+  /**
+   * Frames the flat sheet (t = 0) from a higher, farther vantage so the entire
+   * printable square is visible, then glides back to the normal cube camera by
+   * the Waterbomb Base (t = 1). Respects manual orbit once the user interacts.
+   */
+  private applyStageCameraFraming(t: number): void {
+    if (this.currentOptions.viewportMode !== 'simulator' || this.currentOptions.guidedMode) return;
+    if (this.stageCameraLocked) return;
+
+    if (t >= 1) {
+      if (!this.stageCameraActive) return;
+      this.stageCameraActive = false;
+      this.cameraMain.position.set(0.42, 0.36, 0.56);
+      this.controlsMain.target.set(0, 0, 0);
+      this.cameraMain.lookAt(0, 0, 0);
+      this.controlsMain.update();
+      return;
+    }
+
+    this.stageCameraActive = true;
+    const c = Math.max(0, Math.min(1, t));
+    const s = c * c * (3 - 2 * c);
+    const flat = { azDeg: 0, elDeg: 60, radius: 1.05 };
+    const cube = { azDeg: 36.9, elDeg: 27.2, radius: 0.787 };
+    const az = THREE.MathUtils.lerp(flat.azDeg, cube.azDeg, s) * (Math.PI / 180);
+    const el = THREE.MathUtils.lerp(flat.elDeg, cube.elDeg, s) * (Math.PI / 180);
+    const radius = THREE.MathUtils.lerp(flat.radius, cube.radius, s);
+    this.cameraMain.position.set(
+      radius * Math.cos(el) * Math.sin(az),
+      radius * Math.sin(el),
+      radius * Math.cos(el) * Math.cos(az),
+    );
+    this.controlsMain.target.set(0, 0, 0);
+    this.cameraMain.lookAt(0, 0, 0);
+    this.controlsMain.update();
+  }
+
   public resetCamera(): void {
+    this.stageCameraLocked = false;
+    this.stageCameraActive = false;
     this.cameraMain.position.set(0.42, 0.36, 0.56);
     this.controlsMain.target.set(0, 0, 0);
     this.controlsMain.update();
-    this.cameraRef.position.set(0.42, 0.36, 0.56);
-    this.controlsRef.target.set(0, 0, 0);
-    this.controlsRef.update();
+    this.applyStageCameraFraming(this.currentOptions.guidedMode ? 5 : this.currentOptions.t);
+    this.cameraRef.position.copy(this.cameraMain.position);
+    this.cameraRef.quaternion.copy(this.cameraMain.quaternion);
+    this.cameraRef.updateMatrixWorld();
     this.needsRender = true;
     this.renderCurrentFrame();
   }
 
   public setCameraSpherical(azimDeg: number, elevDeg: number, radius = 0.72): void {
+    this.stageCameraLocked = true;
+    this.stageCameraActive = false;
     const az = (azimDeg * Math.PI) / 180;
     const el = (elevDeg * Math.PI) / 180;
     const x = radius * Math.cos(el) * Math.sin(az);
