@@ -2,9 +2,9 @@
 
 # PhotoBomb3D
 
-**Turn any texture into a foldable origami cube.**
+**Turn any photo into an origami waterbomb.**
 
-[Live Demo](https://henrygetz.github.io/PhotoBomb3D/) · [Print Sheet Preview](docs/print-sheet.png)
+[Live Demo](https://henrygetz.github.io/PhotoBomb3D/)
 
 <img src="docs/demo.png" alt="PhotoBomb3D studio showing a Super Mario ? Block cube" width="880" />
 
@@ -19,7 +19,7 @@ PhotoBomb3D wraps a cube texture, Minecraft block, player head, or 360° planet 
 - **Pocket Planets** — Earth, Moon, Mars, and Jupiter, plus any custom 360° map.
 - **Print-ready PDFs** — US Letter or A4, crisp top-aligned artwork, crop marks, and optional fold guides.
 
-The printable UV sheet is generated from an exact 3D waterbomb fold model, not hand-drawn templates. Before export, the sheet is folded back through the same simulation and checked for seams, orientation, and edge alignment.
+The printable sheet is generated from a simulated waterbomb model.
 
 <div align="center">
   <img src="docs/print-sheet.png" alt="Clean 2D print sheet preview" width="420" />
