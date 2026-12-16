@@ -82,14 +82,6 @@ const SHEET_ZONE_ANCHORS: readonly ZoneLabelAnchor[] = [
   { physicalSlot: 'bottom', u: 0.9375, v: 0.5, fallbackLabel: 'HOLE' },
 ];
 
-const FOLDING_STEPS: readonly string[] = [
-  '1. Cut out the outer square cleanly using the corner crop marks.',
-  '2. Pre-crease both long diagonals (colored side OUT), unfold, then collapse horizontal midline inward into a 4-flap triangle (Waterbomb Base).',
-  '3. Fold all 4 outer base corners up to the top apex along the long-dashed lines to form a diamond.',
-  '4. Fold all 4 left/right diamond points inward to the vertical centerline along the dot-dashed lines.',
-  '5. Fold the 4 top loose tips down along the dotted lines and tuck securely inside the adjacent pockets. Blow gently into the bottom opening to inflate.',
-];
-
 const UV_REGION_KEY_ITEMS: ReadonlyArray<{ readonly color: string; readonly label: string }> = [
   { color: '#fb7185', label: 'Open Paper Slit / Pocket Mouth' },
   { color: '#28c88e', label: 'Top Pole (+Y) [3/8, 5/8]²' },
@@ -436,7 +428,7 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
   includeDuplexBackGuide = false,
   includeFooterInstructions = false,
   showInspectPanel = false,
-  sheetTitle = 'PhotoBomb3D — Print & Fold Sheet',
+  sheetTitle = 'PhotoBomb3D',
 }) => {
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -664,31 +656,15 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
                       </div>
                     </>
                   ) : (
-                    <>
-                      <div
-                        className="sheet-paper-dims"
-                        style={{ fontSize: `${8.0 * pageScale}px` }}
-                      >
-                        {sheetTitle && sheetTitle !== 'PhotoBomb3D — Print & Fold Sheet'
-                          ? `${sheetTitle} \u00A0|\u00A0 `
-                          : ''}
-                        Sheet: {resolvedLayout.sheetIn.toFixed(2)} in (
-                        {resolvedLayout.sheetMm.toFixed(1)} mm) &nbsp;|&nbsp; Cube Edge s = L/4:{' '}
-                        {resolvedLayout.cubeEdgeIn.toFixed(2)} in (
-                        {resolvedLayout.cubeEdgeMm.toFixed(1)} mm) &nbsp;|&nbsp; {dpi} DPI
-                      </div>
-                      <ol
-                        className="sheet-paper-steps"
-                        style={{
-                          fontSize: `${6.7 * pageScale}px`,
-                          gap: `${Math.max(1, 2.2 * pageScale)}px`,
-                        }}
-                      >
-                        {FOLDING_STEPS.map((line) => (
-                          <li key={line}>{line}</li>
-                        ))}
-                      </ol>
-                    </>
+                    <div
+                      className="sheet-paper-micro-label"
+                      data-testid="sheet-micro-label"
+                      style={{
+                        fontSize: `${Math.max(4.5, 6.5 * pageScale)}px`,
+                      }}
+                    >
+                      {sheetTitle?.trim() || 'PhotoBomb3D'}
+                    </div>
                   )}
                 </div>
               )}

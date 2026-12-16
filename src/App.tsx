@@ -58,10 +58,15 @@ import {
   BUILTIN_PRESETS,
   generateClassicD6DieFaces,
   generateMarioQuestionBlockFaces,
+  generatePlanetFallbackPanorama,
   generateProceduralCraftingTableFaces,
   generateProceduralGrassCubeFaces,
   getBuiltinPresetMeta,
+  getPlanetPresetMeta,
   loadMinecraftBlockFaces,
+  loadPlanetPanorama,
+  parsePlanetPresetId,
+  PLANET_PRESETS,
   type MinecraftVersion,
   type PresetId,
 } from './presets/index.ts';
@@ -188,6 +193,7 @@ export const App: React.FC = () => {
     id: string;
     name: string;
     version: MinecraftVersion;
+    kind?: 'block' | 'head';
   } | null>(null);
   const [samplingModeOverride, setSamplingModeOverride] = useState<SamplingMode | null>(null);
   const [cdnRefreshTick, setCdnRefreshTick] = useState(0);
@@ -287,10 +293,10 @@ export const App: React.FC = () => {
   const [marginMm, setMarginMm] = useState(6.35);
   const [bleedMm, setBleedMm] = useState(2.5);
   const [previewSupersample, setPreviewSupersample] = useState<1 | 2>(1);
-  const [creaseStyle, setCreaseStyle] = useState<CreaseGuideStyle>('full');
+  const [creaseStyle, setCreaseStyle] = useState<CreaseGuideStyle>('none');
   const [creaseOpacity, setCreaseOpacity] = useState(0.75);
-  const [includeDuplexBackGuide, setIncludeDuplexBackGuide] = useState(true);
-  const [includeFooterInstructions, setIncludeFooterInstructions] = useState(true);
+  const [includeDuplexBackGuide, setIncludeDuplexBackGuide] = useState(false);
+  const [includeFooterInstructions, setIncludeFooterInstructions] = useState(false);
 
   // Computed outputs
   const [bakeResult, setBakeResult] = useState<BakeResult | null>(null);
@@ -371,19 +377,28 @@ export const App: React.FC = () => {
 
   const effectiveSamplingMode: SamplingMode = samplingModeOverride ?? autoSamplingMode;
 
+  const activePresetIsEquirectangular =
+    inputTab === 'presets' && getBuiltinPresetMeta(activePreset).kind === 'equirectangular';
+
   const printLayout = useMemo(
     () => computePrintLayout(paperFormat, marginMm, includeFooterInstructions),
     [paperFormat, marginMm, includeFooterInstructions],
   );
 
+  const sheetPrintTitle = useMemo(() => {
+    if (activeMinecraftBlock) return `PhotoBomb3D · ${activeMinecraftBlock.name}`;
+    if (inputTab === 'presets') {
+      return `PhotoBomb3D · ${getBuiltinPresetMeta(activePreset).label}`;
+    }
+    if (uploadedLabel) return `PhotoBomb3D · ${uploadedLabel}`;
+    return 'PhotoBomb3D';
+  }, [activeMinecraftBlock, inputTab, activePreset, uploadedLabel]);
+
   // Memoized 6-face artwork after per-face transforms (shared by MiniCubeNet and baker)
   const transformedFacesForNet = useMemo<CubeTextureFaces | null>(() => {
     if (directSheetOverride) return null;
 
-    if (
-      inputTab === 'equirectangular' ||
-      (inputTab === 'presets' && activePreset === 'graticule_globe')
-    ) {
+    if (inputTab === 'equirectangular' || activePresetIsEquirectangular) {
       return null;
     }
 
@@ -411,7 +426,7 @@ export const App: React.FC = () => {
   }, [
     directSheetOverride,
     inputTab,
-    activePreset,
+    activePresetIsEquirectangular,
     crossNetRaw,
     crossLayout,
     crossInsetPct,
@@ -427,10 +442,7 @@ export const App: React.FC = () => {
   const activeSource = useMemo<TargetTextureSource | null>(() => {
     if (directSheetOverride) return null;
 
-    if (
-      inputTab === 'equirectangular' ||
-      (inputTab === 'presets' && activePreset === 'graticule_globe')
-    ) {
+    if (inputTab === 'equirectangular' || activePresetIsEquirectangular) {
       if (!panoRaw) return null;
       return {
         mode: 'equirectangular',
@@ -451,7 +463,7 @@ export const App: React.FC = () => {
   }, [
     directSheetOverride,
     inputTab,
-    activePreset,
+    activePresetIsEquirectangular,
     panoRaw,
     panoRot,
     transformedFacesForNet,
@@ -594,6 +606,24 @@ export const App: React.FC = () => {
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(sheet);
+      } else {
+        const planetId = parsePlanetPresetId(preset);
+        if (planetId) {
+          const planet = getPlanetPresetMeta(planetId);
+          setActiveMinecraftBlock(null);
+          setSamplingModeOverride(null);
+          setActivePreset(preset);
+          setInputTab('presets');
+          setDirectSheetOverride(null);
+          setPanoRot(planet.defaultRotation);
+          // Instant deterministic procedural globe while the bundled 2:1 map decodes.
+          setPanoRaw(generatePlanetFallbackPanorama(planetId, 1024, 512));
+          const loaded = await loadPlanetPanorama(planet, (path) =>
+            loadImageElementToRgba(resolveStaticAssetUrl(path)),
+          );
+          if (seq !== presetLoadSeqRef.current) return;
+          setPanoRaw(loaded.buffer);
+        }
       }
     },
     [applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms],
@@ -920,6 +950,8 @@ export const App: React.FC = () => {
         activePreset,
         activeMinecraftBlock,
         samplingMode: effectiveSamplingMode,
+        panoRot,
+        panoResolution: panoRaw ? `${panoRaw.width}x${panoRaw.height}` : null,
       }),
     };
     (window as unknown as Record<string, unknown>).__waterbombTestHooks = api;
@@ -945,6 +977,8 @@ export const App: React.FC = () => {
     activePreset,
     activeMinecraftBlock,
     effectiveSamplingMode,
+    panoRot,
+    panoRaw,
     startGuidedMapping,
     cancelGuidedMapping,
   ]);
@@ -1324,9 +1358,7 @@ export const App: React.FC = () => {
           creaseOpacity,
           includeDuplexBackGuide,
           includeFooterInstructions,
-          title:
-            overrideTitle ??
-            (activeMinecraftBlock ? `PhotoBomb3D — ${activeMinecraftBlock.name}` : undefined),
+          title: overrideTitle ?? sheetPrintTitle,
         });
         const outcome = await exportOrShareBlob(
           new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
@@ -1357,7 +1389,7 @@ export const App: React.FC = () => {
       bakeInBackgroundWorker,
       bakeAtExportResolution,
       effectiveSamplingMode,
-      activeMinecraftBlock,
+      sheetPrintTitle,
       paperFormat,
       marginMm,
       creaseStyle,
@@ -1485,6 +1517,7 @@ export const App: React.FC = () => {
     const aspect = buf.width / Math.max(1, buf.height);
     if (aspect >= 1.7 && aspect <= 2.35) {
       setPanoRaw(buf);
+      setPanoRot({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
       setInputTab('equirectangular');
     } else {
       setCrossNetRaw(buf);
@@ -2028,14 +2061,23 @@ export const App: React.FC = () => {
                 {inputTab !== 'presets' && <option value="">Custom upload</option>}
                 {inputTab === 'presets' && activeMinecraftBlock && (
                   <option value="__minecraft__">
-                    {activeMinecraftBlock.name} ({activeMinecraftBlock.version})
+                    {activeMinecraftBlock.kind === 'head'
+                      ? activeMinecraftBlock.name
+                      : `${activeMinecraftBlock.name} (${activeMinecraftBlock.version})`}
                   </option>
                 )}
-                {BUILTIN_PRESETS.map((preset) => (
+                {BUILTIN_PRESETS.filter((preset) => !parsePlanetPresetId(preset.id)).map((preset) => (
                   <option key={preset.id} value={preset.id}>
                     {preset.label}
                   </option>
                 ))}
+                <optgroup label="Pocket Planets">
+                  {PLANET_PRESETS.map((planet) => (
+                    <option key={planet.id} value={`planet_${planet.id}`}>
+                      {planet.label}
+                    </option>
+                  ))}
+                </optgroup>
               </select>
             </div>
 
@@ -2050,7 +2092,7 @@ export const App: React.FC = () => {
               }}
             >
               <Box size={13} />
-              <span>Browse Minecraft Blocks…</span>
+              <span>Minecraft Blocks &amp; Heads…</span>
             </button>
 
             <button
@@ -2671,6 +2713,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="disclosure-btn"
+              data-testid="btn-advanced-print"
               onClick={() => setShowAdvancedPrint((v) => !v)}
               aria-expanded={showAdvancedPrint}
             >
@@ -2720,7 +2763,7 @@ export const App: React.FC = () => {
                     value={creaseStyle}
                     onChange={(e) => setCreaseStyle(e.target.value as CreaseGuideStyle)}
                   >
-                    <option value="none">None (Cut Border Only)</option>
+                    <option value="none">None (Crop Marks Only)</option>
                     <option value="ticks">Edge Ticks Only</option>
                     <option value="subtle">Subtle Creases</option>
                     <option value="full">Full M/V Dashed</option>
@@ -2766,15 +2809,17 @@ export const App: React.FC = () => {
                   <span className="field-label">Duplex Page 2 Back-Side Guide</span>
                   <input
                     type="checkbox"
+                    data-testid="toggle-duplex-guide"
                     checked={includeDuplexBackGuide}
                     onChange={(e) => setIncludeDuplexBackGuide(e.target.checked)}
                   />
                 </label>
 
                 <label className="field-row" style={{ cursor: 'pointer' }}>
-                  <span className="field-label">Margin Folding Instructions</span>
+                  <span className="field-label">Print Micro-Label</span>
                   <input
                     type="checkbox"
+                    data-testid="toggle-margin-label"
                     checked={includeFooterInstructions}
                     onChange={(e) => setIncludeFooterInstructions(e.target.checked)}
                   />
@@ -3033,9 +3078,7 @@ export const App: React.FC = () => {
                   includeDuplexBackGuide={includeDuplexBackGuide}
                   includeFooterInstructions={includeFooterInstructions}
                   showInspectPanel={showSheetInspectPanel}
-                  sheetTitle={
-                    activeMinecraftBlock ? `PhotoBomb3D — ${activeMinecraftBlock.name}` : undefined
-                  }
+                  sheetTitle={sheetPrintTitle}
                 />
               </div>
             )}
@@ -3336,7 +3379,29 @@ export const App: React.FC = () => {
           clearGuidedState();
           setDirectSheetOverride(null);
           setUploadedLabel(null);
-          setActiveMinecraftBlock({ id, name, version });
+          setActiveMinecraftBlock({ id, name, version, kind: 'block' });
+          // Reset the preset kind so a previously selected planet/graticule cannot shadow cube faces.
+          setActivePreset('calibration');
+          setInputTab('presets');
+          setRawFaces(faces);
+          resetFaceTransforms();
+          applySeamlessFrontOrientation();
+          setSamplingModeOverride(null);
+        }}
+        onSelectPlayerHead={({ username, faces }) => {
+          cdnUpgradeSeqRef.current++;
+          presetLoadSeqRef.current++;
+          clearGuidedState();
+          setDirectSheetOverride(null);
+          setUploadedLabel(null);
+          setActiveMinecraftBlock({
+            id: `player-head:${username.toLowerCase()}`,
+            name: `${username}'s Head`,
+            version: minecraftVersion,
+            kind: 'head',
+          });
+          // Reset the preset kind so a previously selected planet/graticule cannot shadow cube faces.
+          setActivePreset('calibration');
           setInputTab('presets');
           setRawFaces(faces);
           resetFaceTransforms();

@@ -40,15 +40,16 @@ const PT_PER_MM = 72 / 25.4;
 export function computePrintLayout(
   paper: PaperFormat,
   marginMm: number,
-  includeFooterInstructions: boolean,
+  _includeFooterInstructions: boolean,
 ): PrintLayoutSpec {
   const pageWidthPts = paper === 'letter' ? 612 : 595.28;
   const pageHeightPts = paper === 'letter' ? 792 : 841.89;
   const marginPts = Math.max(6, marginMm * PT_PER_MM);
-  const footerPts = includeFooterInstructions ? 116 : 0;
 
+  // The square always fills the width-limited safe area (8.00 in Letter / 197 mm A4);
+  // optional micro-labels sit strictly beneath the square without shrinking it.
   const availW = pageWidthPts - 2 * marginPts;
-  const availH = pageHeightPts - 2 * marginPts - footerPts;
+  const availH = pageHeightPts - 2 * marginPts;
   const squarePts = Math.max(72, Math.min(availW, availH));
   const squareX = (pageWidthPts - squarePts) * 0.5;
   // Flush against the top safe margin so unused paper height sits cleanly beneath the square.
@@ -171,35 +172,17 @@ export async function generateWaterbombPdf(
     false,
   );
 
+  // Optional understated single-line micro-label strictly below the square
+  // (never instruction paragraphs or technical math). Default export keeps Page 1 pure.
   if (options.includeFooterInstructions) {
-    const prefix = options.title ? `${options.title}  |  ` : '';
-    const dimLabel = `${prefix}Sheet: ${layout.sheetIn.toFixed(2)} in (${layout.sheetMm.toFixed(1)} mm)  |  Cube Edge s = L/4: ${layout.cubeEdgeIn.toFixed(2)} in (${layout.cubeEdgeMm.toFixed(1)} mm)  |  ${options.dpi} DPI`;
-    page1.drawText(dimLabel, {
-      x: layout.squareX,
-      y: layout.squareY - 18,
-      size: 8.2,
-      font: fontBold,
-      color: rgb(0.15, 0.18, 0.22),
+    const label = options.title?.trim() || 'PhotoBomb3D';
+    page1.drawText(label, {
+      x: layout.squareX + 1.5,
+      y: layout.squareY - 11,
+      size: 6.5,
+      font,
+      color: rgb(0.56, 0.58, 0.62),
     });
-
-    const steps = [
-      '1. Cut out the outer square cleanly using the corner crop marks.',
-      '2. Pre-crease both long diagonals (colored side OUT), unfold, then collapse horizontal midline inward into a 4-flap triangle (Waterbomb Base).',
-      '3. Fold all 4 outer base corners up to the top apex along the long-dashed lines to form a diamond.',
-      '4. Fold all 4 left/right diamond points inward to the vertical centerline along the dot-dashed lines.',
-      '5. Fold the 4 top loose tips down along the dotted lines and tuck securely inside the adjacent pockets. Blow gently into the bottom opening to inflate.',
-    ];
-    let y = layout.squareY - 34;
-    for (const line of steps) {
-      page1.drawText(line, {
-        x: layout.squareX,
-        y,
-        size: 7.4,
-        font,
-        color: rgb(0.24, 0.27, 0.32),
-      });
-      y -= 13;
-    }
   }
 
   // Optional Page 2: Horizontally mirrored Duplex Back-Side Fold Guide (top-flush registration)

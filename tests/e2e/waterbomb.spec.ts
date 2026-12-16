@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { PDFDocument } from 'pdf-lib';
 import { expect, test, type Page } from '@playwright/test';
 
 interface TestHooksState {
@@ -16,8 +18,15 @@ interface TestHooksState {
   selectedPhysicalSlot: string | null;
   syncCompareCameras: boolean;
   activePreset: string;
-  activeMinecraftBlock: { id: string; name: string; version: string } | null;
+  activeMinecraftBlock: {
+    id: string;
+    name: string;
+    version: string;
+    kind?: 'block' | 'head';
+  } | null;
   samplingMode: 'pixel' | 'smooth';
+  panoRot: { yawDeg: number; pitchDeg: number; rollDeg: number };
+  panoResolution: string | null;
 }
 
 type WindowWithHooks = Window & {
@@ -52,6 +61,31 @@ async function waitNextBake(page: Page, prevCount: number): Promise<number> {
   return page.evaluate(
     () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
   );
+}
+
+async function waitForBakeSettled(page: Page, quietMs = 380, timeout = 25000): Promise<number> {
+  const start = Date.now();
+  let last = -1;
+  let stableSince = Date.now();
+  while (Date.now() - start < timeout) {
+    const st = await page.evaluate(() => {
+      const s = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return { isBaking: s?.isBaking ?? true, hasBake: s?.hasBake ?? false, bakeCount: s?.bakeCount ?? -1 };
+    });
+    if (!st.isBaking && st.hasBake) {
+      if (st.bakeCount !== last) {
+        last = st.bakeCount;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= quietMs) {
+        return st.bakeCount;
+      }
+    } else {
+      last = -1;
+      stableSince = Date.now();
+    }
+    await page.waitForTimeout(80);
+  }
+  throw new Error('Timed out waiting for background bake to settle');
 }
 
 async function assertCraftControlsAndPalette(page: Page): Promise<void> {
@@ -823,13 +857,31 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByText('Flat-Sheet Inspector')).toHaveCount(0);
     await expect(page.getByText('Seam & UV Region Key')).toHaveCount(0);
     await expect(page.locator('.sheet-floating-pill')).toContainText(/US Letter.*print.*cube.*300 DPI/);
+    // Default 1-page clean sheet: pure artwork + exterior crop marks, no fold lines, duplex pill, or footer.
+    await expect(page.getByLabel('Print Fold Lines')).not.toBeChecked();
+    await expect(page.getByTestId('sheet-side-back')).toHaveCount(0);
+    await expect(page.getByTestId('sheet-micro-label')).toHaveCount(0);
     await page.screenshot({ path: 'output/e2e-desktop-2d.png' });
 
+    // Duplex is strictly opt-in under Advanced Print Settings.
+    await page.getByTestId('btn-advanced-print').click();
+    await page.getByTestId('toggle-duplex-guide').check();
+    await page.waitForTimeout(140);
+    await expect(page.getByRole('button', { name: 'Back Guide', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Back Guide', exact: true }).click();
     await page.waitForTimeout(140);
     await expect(page.getByText('DUPLEX BACK-SIDE FOLD GUIDE')).toBeVisible();
     await page.screenshot({ path: 'output/e2e-desktop-2d-duplex.png' });
     await page.getByRole('button', { name: 'Front', exact: true }).click();
+    await page.getByTestId('toggle-duplex-guide').uncheck();
+    await page.waitForTimeout(120);
+    await expect(page.getByTestId('sheet-side-back')).toHaveCount(0);
+    // Optional micro-label renders a single understated line only when enabled.
+    await page.getByTestId('toggle-margin-label').check();
+    await page.waitForTimeout(100);
+    await expect(page.getByTestId('sheet-micro-label')).toContainText('PhotoBomb3D · Crafting Table');
+    await page.getByTestId('toggle-margin-label').uncheck();
+    await page.getByTestId('btn-advanced-print').click();
     await page.getByRole('button', { name: '3D Cube', exact: true }).click();
 
     // 3. Minecraft Version & Block Selector modal (12 Featured Blocks, hidden Featured on search, command_block sprite crop, leaf tint)
@@ -879,8 +931,29 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.screenshot({ path: 'output/e2e-command-block-3d.png' });
 
-    // Load acacia_leaves and verify green biome foliage tint (not un-tinted greyscale)
+    // Search "leaves" and verify grayscale foliage thumbnails are biome-tinted green while cherry stays pink/raw.
     await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-block-search').fill('leaves');
+    await expect(page.getByTestId('mc-block-oak_leaves')).toBeVisible({ timeout: 25000 });
+    for (const leafId of [
+      'oak_leaves',
+      'acacia_leaves',
+      'birch_leaves',
+      'dark_oak_leaves',
+      'jungle_leaves',
+      'mangrove_leaves',
+      'spruce_leaves',
+    ]) {
+      const thumb = page.getByTestId(`mc-block-${leafId}`).locator('img.mc-thumb-img');
+      await expect(thumb).toBeVisible({ timeout: 15000 });
+      await expect(thumb).toHaveAttribute('data-thumb-kind', 'tinted');
+    }
+    const cherryThumb = page.getByTestId('mc-block-cherry_leaves').locator('img.mc-thumb-img');
+    await expect(cherryThumb).toBeVisible({ timeout: 15000 });
+    await expect(cherryThumb).toHaveAttribute('data-thumb-kind', 'raw');
+    await page.screenshot({ path: 'output/e2e-minecraft-leaves-search.png' });
+
+    // Load acacia_leaves and verify green biome foliage tint in the 3D fold (not un-tinted greyscale)
     await page.getByTestId('mc-block-search').fill('acacia_leaves');
     await page.waitForTimeout(120);
     await page.getByTestId('mc-block-acacia_leaves').click();
@@ -913,7 +986,6 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.screenshot({ path: 'output/e2e-obsidian-3d.png' });
 
     // 4. 300 DPI PDF Export check on both pixel art (obsidian/command) and smooth artwork (D6 Die)
-    const fs = await import('node:fs');
     const pixelExportStart = Date.now();
     const pixelPdfPromise = page.waitForEvent('download');
     await page.getByTestId('btn-export-pdf').click();
@@ -924,6 +996,8 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await pixelPdf.saveAs('output/e2e-pixel-export.pdf');
     expect(fs.statSync('output/e2e-pixel-export.pdf').size).toBeLessThan(1_200_000);
     expect(pixelExportMs).toBeLessThan(10_000);
+    const pixelPdfDoc = await PDFDocument.load(fs.readFileSync('output/e2e-pixel-export.pdf'));
+    expect(pixelPdfDoc.getPageCount()).toBe(1);
 
     await page.getByLabel('Load sample').selectOption('dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
@@ -938,9 +1012,118 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(smoothPdfSize).toBeLessThan(950_000);
     expect(smoothPdfSize).toBeGreaterThan(40_000);
     expect(smoothExportMs).toBeLessThan(10_000);
+    const smoothPdfDoc = await PDFDocument.load(fs.readFileSync('output/e2e-smooth-export.pdf'));
+    expect(smoothPdfDoc.getPageCount()).toBe(1);
     console.log(
       `[E2E PDF] pixel=${Math.round(fs.statSync('output/e2e-pixel-export.pdf').size / 1024)}KB (${pixelExportMs}ms), smooth=${Math.round(smoothPdfSize / 1024)}KB (${smoothExportMs}ms)`,
     );
+
+    expect(errors).toEqual([]);
+  });
+
+  test('verifies Pocket Planets (Earth/Moon/Mars/Jupiter), Minecraft Player Head lookup + overlay, and 1-page planet PDF', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text();
+      // Ashcon Mojang relay is frequently rate-limited (429); the app transparently falls back to
+      // the direct CORS skin PNG service, and Chromium logs the 429 response as a resource error.
+      if (/Failed to load resource: the server responded with a status of 429/i.test(text)) return;
+      errors.push(text);
+    });
+
+    await page.goto('/');
+    await waitForInitialBake(page);
+
+    // 1. Pocket Planets group: 4 bundled 2:1 NASA/Solar System Scope maps with smooth sampling.
+    const planetCases = [
+      { id: 'earth', yaw: -90 },
+      { id: 'moon', yaw: -90 },
+      { id: 'mars', yaw: -90 },
+      { id: 'jupiter', yaw: -135 },
+    ] as const;
+    for (const planet of planetCases) {
+      const assetResponse = page.waitForResponse(
+        (res) => res.url().includes(`/planets/${planet.id}.jpg`) && res.status() === 200,
+        { timeout: 20000 },
+      );
+      await page.getByLabel('Load sample').selectOption(`planet_${planet.id}`);
+      await assetResponse;
+      await waitForBakeSettled(page);
+      const st = await page.evaluate(
+        () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+      );
+      expect(st.activePreset).toBe(`planet_${planet.id}`);
+      expect(st.samplingMode).toBe('smooth');
+      expect(st.panoResolution).toBe('1024x512');
+      expect(st.panoRot.yawDeg).toBe(planet.yaw);
+      expect(st.hasBake).toBe(true);
+      if (planet.id === 'earth' || planet.id === 'jupiter') {
+        await page.screenshot({ path: `output/e2e-planet-${planet.id}-3d.png` });
+      }
+    }
+
+    // 2D sheet preview + lean 1-page smooth planet PDF export.
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await page.waitForTimeout(260);
+    await page.screenshot({ path: 'output/e2e-planet-jupiter-2d.png' });
+    const planetPdfStart = Date.now();
+    const planetPdfPromise = page.waitForEvent('download');
+    await page.getByTestId('btn-export-pdf').click();
+    const planetPdf = await planetPdfPromise;
+    const planetPdfMs = Date.now() - planetPdfStart;
+    await planetPdf.saveAs('output/e2e-planet-jupiter.pdf');
+    const planetPdfSize = fs.statSync('output/e2e-planet-jupiter.pdf').size;
+    expect(planetPdfSize).toBeLessThan(1_200_000);
+    expect(planetPdfMs).toBeLessThan(12_000);
+    const planetPdfDoc = await PDFDocument.load(fs.readFileSync('output/e2e-planet-jupiter.pdf'));
+    expect(planetPdfDoc.getPageCount()).toBe(1);
+    console.log(
+      `[E2E Planet PDF] ${Math.round(planetPdfSize / 1024)}KB (${planetPdfMs}ms)`,
+    );
+    await page.getByRole('button', { name: '3D Cube', exact: true }).click();
+
+    // 2. Minecraft Player Head tab: real Java username lookup (Ashcon + CORS skin fallback) & hat overlay.
+    await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-tab-head').click();
+    await expect(page.getByTestId('mc-head-username')).toBeVisible();
+    // Chip triggers real lookup; Ashcon may rate-limit and fall back transparently to direct skin PNG.
+    await page.getByTestId('mc-head-example-Notch').click();
+    await expect(page.getByTestId('mc-head-preview')).toBeVisible({ timeout: 45000 });
+    await expect(page.getByTestId('mc-head-error')).toHaveCount(0);
+    const headPreviewInfo = await page.evaluate(() => {
+      const imgs = Array.from(
+        document.querySelectorAll<HTMLImageElement>('.mc-head-faces-grid img.mc-head-face-img'),
+      );
+      return {
+        count: imgs.length,
+        allLoaded: imgs.every((img) => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0),
+        minSize: Math.min(...imgs.map((img) => Math.min(img.naturalWidth, img.naturalHeight))),
+      };
+    });
+    expect(headPreviewInfo.count).toBe(6);
+    expect(headPreviewInfo.allLoaded).toBe(true);
+    expect(headPreviewInfo.minSize).toBeGreaterThanOrEqual(8);
+    await page.waitForTimeout(250);
+    await page.screenshot({ path: 'output/e2e-player-head-modal.png' });
+    await page.getByTestId('mc-head-apply').click();
+    await expect(page.getByTestId('mc-browser-modal')).toHaveCount(0, { timeout: 10000 });
+    // Verify selecting a player head after a planet properly resets the equirectangular preset shadow.
+    await page.waitForFunction(() => {
+      const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st && st.activeMinecraftBlock?.id === 'player-head:notch';
+    });
+    await waitForBakeSettled(page);
+    const headState = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(headState.samplingMode).toBe('pixel');
+    expect(headState.activeMinecraftBlock?.kind).toBe('head');
+    expect(headState.activePreset).toBe('calibration');
+    await page.screenshot({ path: 'output/e2e-player-head-3d.png' });
 
     expect(errors).toEqual([]);
   });
@@ -1080,6 +1263,55 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       );
       expect(sheetOverflow).toBe(true);
       await page.screenshot({ path: 'output/e2e-mobile-2d.png' });
+
+      // 3. Mobile Minecraft modal: fixed 72dvh bottom sheet (no height jump while searching) + swipe-down/backdrop dismiss.
+      await page.evaluate(() => {
+        (window as unknown as WindowWithHooks).__waterbombTestHooks!.openMinecraftModal();
+      });
+      const dialog = page.getByTestId('mc-browser-modal');
+      await expect(dialog).toBeVisible();
+      await expect(page.getByTestId('mc-featured-grid')).toBeVisible({ timeout: 25000 });
+      const sheetCard = page.getByTestId('mc-modal-card');
+      const initialBox = await sheetCard.boundingBox();
+      expect(initialBox).not.toBeNull();
+      expect(Math.abs(initialBox!.height - 844 * 0.72)).toBeLessThan(5);
+      expect(Math.abs(initialBox!.y + initialBox!.height - 844)).toBeLessThan(3);
+      await expect(page.getByTestId('mc-sheet-handle')).toBeVisible();
+
+      await page.getByTestId('mc-block-search').fill('ore');
+      await expect(page.getByTestId('mc-block-iron_ore')).toBeVisible({ timeout: 25000 });
+      const oreBox = await sheetCard.boundingBox();
+      expect(oreBox).not.toBeNull();
+      expect(Math.abs(oreBox!.height - initialBox!.height)).toBeLessThan(1.5);
+      expect(Math.abs(oreBox!.y - initialBox!.y)).toBeLessThan(1.5);
+
+      await page.getByTestId('mc-block-search').fill('grass');
+      await expect(page.getByTestId('mc-block-grass_block')).toBeVisible({ timeout: 15000 });
+      await expect(page.getByTestId('mc-featured-grid')).toHaveCount(0);
+      const grassBox = await sheetCard.boundingBox();
+      expect(grassBox).not.toBeNull();
+      expect(Math.abs(grassBox!.height - initialBox!.height)).toBeLessThan(1.5);
+      expect(Math.abs(grassBox!.y - initialBox!.y)).toBeLessThan(1.5);
+      await page.screenshot({ path: 'output/e2e-mobile-minecraft-sheet.png' });
+
+      // Swipe down past threshold on the sheet handle/header dismisses the bottom sheet.
+      const handleBox = await page.getByTestId('mc-sheet-handle').boundingBox();
+      expect(handleBox).not.toBeNull();
+      const hx = handleBox!.x + handleBox!.width / 2;
+      const hy = handleBox!.y + handleBox!.height / 2;
+      await page.mouse.move(hx, hy);
+      await page.mouse.down();
+      await page.mouse.move(hx, hy + 130, { steps: 8 });
+      await page.mouse.up();
+      await expect(dialog).toHaveCount(0, { timeout: 2500 });
+
+      // Backdrop tap also dismisses cleanly.
+      await page.evaluate(() => {
+        (window as unknown as WindowWithHooks).__waterbombTestHooks!.openMinecraftModal();
+      });
+      await expect(dialog).toBeVisible();
+      await page.getByTestId('mc-browser-modal').click({ position: { x: 12, y: 12 } });
+      await expect(dialog).toHaveCount(0, { timeout: 2500 });
 
       expect(failed404s).toEqual([]);
       expect(errors).toEqual([]);

@@ -108,26 +108,13 @@
   overflow: hidden;
 }
 
-.sheet-paper-dims {
-  font-weight: 700;
-  color: #262e38;
-  line-height: 1.25;
+.sheet-paper-micro-label {
+  color: #8c919c;
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.sheet-paper-steps {
-  display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  color: #3d4552;
-}
-
-.sheet-paper-steps li {
-  line-height: 1.32;
+  letter-spacing: 0.01em;
 }
 
 .sheet-paper-polarity {

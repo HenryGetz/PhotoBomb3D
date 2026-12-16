@@ -1,6 +1,7 @@
 import type { SamplingMode, CubeTextureFaces } from '../baker/samplers.ts';
 import { generateProceduralGrassCubeFaces } from '../baker/calibrationCube.ts';
 import type { CubeFaceId, RgbaBuffer } from '../origami/index.ts';
+import { PLANET_PRESETS, planetPresetId, type PlanetId } from './planetPresets.ts';
 
 export { generateProceduralGrassCubeFaces };
 
@@ -11,6 +12,7 @@ export type PresetId =
   | 'classic_d6_die'
   | 'dayton_dodge'
   | 'graticule_globe'
+  | `planet_${PlanetId}`
   | 'ref_luhman16b'
   | 'ref_minerboxes'
   | 'calibration';
@@ -78,6 +80,15 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
     samplingMode: 'smooth',
     isInstant: true,
   },
+  ...PLANET_PRESETS.map((planet) => ({
+    id: planetPresetId(planet.id),
+    label: planet.label,
+    shortDesc: planet.shortDesc,
+    kind: 'equirectangular' as const,
+    samplingMode: 'smooth' as const,
+    badge: '2:1',
+    isInstant: false,
+  })),
   {
     id: 'ref_luhman16b',
     label: 'Ref: Luhman 16B',

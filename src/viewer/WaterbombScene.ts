@@ -334,8 +334,8 @@ export class WaterbombViewerController {
       polygonOffsetUnits: 1,
     });
     this.edgeMat = new THREE.MeshStandardMaterial({
-      color: 0xb0aba1,
-      roughness: 0.94,
+      color: 0x7e7970,
+      roughness: 0.96,
       metalness: 0.0,
       side: THREE.FrontSide,
       transparent: false,

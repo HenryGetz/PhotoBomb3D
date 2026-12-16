@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import {
@@ -82,6 +83,10 @@ describe('Print-Ready Export Engine & Physical Scaling', () => {
       includeFooterInstructions: false,
     });
     expect(Buffer.from(single.pdfBytes.slice(0, 5)).toString()).toBe('%PDF-');
+    const singleDoc = await PDFDocument.load(single.pdfBytes);
+    expect(singleDoc.getPageCount()).toBe(1);
+    // Default 1-page export keeps the page clean: no Page 2 guide, no instruction paragraphs.
+    expect(singleDoc.getPage(0).getSize()).toMatchObject({ width: 612, height: 792 });
 
     const duplex = await generateWaterbombPdf(pngBytes, {
       paper: 'a4',
@@ -94,6 +99,8 @@ describe('Print-Ready Export Engine & Physical Scaling', () => {
     });
     const pdfStr = Buffer.from(duplex.pdfBytes).toString('latin1');
     expect(pdfStr.startsWith('%PDF-')).toBe(true);
+    const duplexDoc = await PDFDocument.load(duplex.pdfBytes);
+    expect(duplexDoc.getPageCount()).toBe(2);
     expect(duplex.pdfBytes.byteLength).toBeGreaterThan(single.pdfBytes.byteLength);
   });
 
