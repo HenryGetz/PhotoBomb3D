@@ -1,43 +1,48 @@
+<div align="center">
+
 # PhotoBomb3D
 
-Kinematics-first origami UV synthesis and verified 3D fold-to-inflate simulator for converting any custom cube net, 6-face artwork, or 360° panorama into a print-ready **origami waterbomb (inflatable cube)** sheet (`s = L / 4`).
+**Turn any texture into a foldable origami cube.**
 
-## Quick Start: Convert a 4×3 Cube Net to a Waterbomb JPEG (Python CLI)
+[Live Demo](https://henrygetz.github.io/PhotoBomb3D/) · [Print Sheet Preview](docs/print-sheet.png)
 
-Requires Python 3 with `numpy` and `pillow`:
+<img src="docs/demo.png" alt="PhotoBomb3D studio showing a Super Mario ? Block cube" width="880" />
 
-```bash
-python3 scripts/waterbomb_cli.py fixtures/inputs/dayton-dodge-cube.jpg \
-  -o output/dayton-dodge-waterbomb.jpg \
-  --resolution 2400 \
-  --creases none \
-  --bleed-mm 2.5 \
-  --verify-net output/dayton-dodge-verify-6faces.png \
-  --verify-3d output/dayton-dodge-verify-3d.png
-```
+</div>
 
-CLI options:
-- `--mode auto|4x3|3x4|equirectangular`
-- `--resolution 2400` (square pixel resolution; e.g. `2400` = 300 DPI @ 8 in)
-- `--creases none|ticks|subtle|full`
-- `--blowhole bottom|top|front|back|left|right` (default `bottom`)
-- `--bleed-mm 2.5` (seam and pocket edge bleed dilation width)
-- `--verify-net <path>` & `--verify-3d <path>` (forward-folds the output JPEG back to `t = 5` and renders 6-face net + dual-view 3D cube preview)
+PhotoBomb3D wraps a cube texture, Minecraft block, player head, or 360° planet map onto a traditional origami waterbomb crease pattern. Preview the fold in 3D, print one page, and fold it into a real cube.
 
-## Web Application & Print Export
+## What you can make
+
+- **Minecraft blocks & heads** — browse the block catalog or look up any Java username.
+- **Your own artwork** — drop in a 4×3 cross net, six face images, or a 2:1 equirectangular panorama.
+- **Pocket Planets** — Earth, Moon, Mars, and Jupiter, plus any custom 360° map.
+- **Print-ready PDFs** — US Letter or A4, crisp top-aligned artwork, crop marks, and optional fold guides.
+
+The printable UV sheet is generated from an exact 3D waterbomb fold model, not hand-drawn templates. Before export, the sheet is folded back through the same simulation and checked for seams, orientation, and edge alignment.
+
+<div align="center">
+  <img src="docs/print-sheet.png" alt="Clean 2D print sheet preview" width="420" />
+  <img src="docs/minecraft-modal.png" alt="Minecraft Blocks & Heads picker" width="420" />
+</div>
+
+<div align="center">
+  <img src="docs/mobile.png" alt="PhotoBomb3D on mobile" width="240" />
+</div>
+
+## Try it locally
 
 ```bash
 npm install
-npm run dev        # Start local dev server
-npm run build      # Typecheck + production bundle
-npm run test       # Run Vitest math, reference PDF, calibration, and export tests
-npm run test:e2e   # Run Playwright headless WebGL verification tests
+npm run dev
 ```
 
-## Architecture
+Built with Three.js, fully client-side, and responsive on mobile. No account, server, or upload required.
 
-- `src/origami/` — Exact `[0, 1]²` 116-triangle zero-stretch crease graph (`FOLD 1.1`), multi-stage forward kinematics (`t ∈ [0, 5]`), exterior visibility & back-side exposure audit, and analytical forward cube renderer.
-- `src/baker/` — Forward-model-driven inverse UV baker with Catmull-Rom bicubic supersampling, Euclidean seam/pocket bleed dilation, Calibration Cube generator, and SSIM/orientation/edge-continuity metrics.
-- `src/textures/` — 4×3 / 3×4 Cross UV Net extractor and 6-face affine crop/rotate/flip transforms.
-- `src/export/` — Client-side US Letter / A4 PDF exporter (`pdf-lib`) with physical scale `s = L / 4`, crease guide taxonomy, optional margin folding instructions, and optional horizontally mirrored Page 2 Duplex Back-Side Fold Guide.
-- `src/viewer/` — Interactive Three.js WebGL simulator with synchronized Side-by-Side Diff, Diff Heatmap, X-Ray / Exploded Layers inspector, and 2D Flat-Sheet UV inspector.
+## Development
+
+```bash
+npm run build       # Typecheck + production bundle
+npm test            # Unit and round-trip geometry tests
+npm run test:e2e    # Headless browser verification
+```
