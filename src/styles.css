@@ -223,6 +223,81 @@ body,
   border-color: rgba(242, 239, 233, 0.42);
 }
 
+.face-cube-cta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.face-cube-cta-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.face-cube-copy-btn {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  line-height: 1.25;
+  white-space: normal;
+  text-align: center;
+}
+
+.face-cube-copy-btn.is-contextual {
+  background: rgba(242, 239, 233, 0.12);
+  border-color: rgba(242, 239, 233, 0.48);
+}
+
+.face-cube-copy-btn.is-copied,
+.face-cube-copy-btn.is-copied:hover:not(:disabled) {
+  background: rgba(242, 239, 233, 0.16);
+  border-color: rgba(242, 239, 233, 0.8);
+  color: #fff;
+}
+
+.face-cube-help-btn {
+  flex: 0 0 28px;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(242, 239, 233, 0.22);
+  background: rgba(242, 239, 233, 0.04);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.face-cube-help-btn:hover,
+.face-cube-help-btn[aria-expanded='true'] {
+  background: rgba(242, 239, 233, 0.12);
+  border-color: rgba(242, 239, 233, 0.55);
+  color: var(--text);
+}
+
+.face-cube-help-btn:focus-visible {
+  outline: 1.5px solid rgba(242, 239, 233, 0.85);
+  outline-offset: 2px;
+}
+
+.face-cube-help-popover {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  background: rgba(242, 239, 233, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
 .section {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -1469,6 +1544,12 @@ input[type='range']:focus-visible::-moz-range-thumb,
     display: inline-flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .face-cube-help-btn {
+    flex-basis: 40px;
+    width: 40px;
+    min-height: 40px;
   }
 
   .segmented-btn {

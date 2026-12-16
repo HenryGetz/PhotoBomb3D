@@ -1,0 +1,12 @@
+Using the attached image as the exact visual reference for the person's face and head, generate a hyper-realistic photographic 4:3 unfolded cube UV texture net (exact 4x3 grid of equal squares) with flat, even lighting.
+
+The 6 active squares form a horizontal cross—Top (Row 1 Col 2), Left/Front/Right/Back (Row 2 Cols 1–4), Bottom (Row 3 Col 2)—with the 6 empty squares pure white (#FFFFFF).
+
+Fill every active square 100% edge-to-edge with continuous skin and hair wrapped seamlessly across shared edges:
+- Front (Row 2 Col 2): Fit the ENTIRE face—eyebrows, eyes, nose, mouth, and chin—strictly inside this single square, temple-to-temple, with the mouth fully above the bottom seam and the chin ending at the bottom edge.
+- Top (Row 1 Col 2): Upper forehead, hairline, and top scalp/hair.
+- Left & Right (Row 2 Cols 1 & 3): Seamless continuation from the temples to each ear (no side profiles).
+- Back (Row 2 Col 4): Rear hair/scalp and nape.
+- Bottom (Row 3 Col 2): Strictly underside of chin and neck skin only (no lips, mouth, or face).
+
+Zero background, clothing, shoulders, margins, borders, grid lines, or text labels.

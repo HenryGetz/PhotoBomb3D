@@ -134,11 +134,12 @@ function makeSolidBuffer(
 }
 
 describe('Procedural Instant-Load Presets', () => {
-  it('exposes exactly 10 curated presets across 3 groups and hides internal diagnostics presets', () => {
+  it('exposes 11 curated presets across 4 groups and hides internal diagnostics presets', () => {
     expect(SAMPLE_PRESET_GROUPS.map((g) => [g.id, g.label])).toEqual([
       ['arcade', 'Arcade & Classic'],
       ['minecraft', 'Minecraft'],
       ['planets', 'Pocket Planets'],
+      ['faces', 'Face Cubes'],
     ]);
     expect(BUILTIN_PRESETS.map((p) => [p.id, p.label, p.group, p.samplingMode])).toEqual([
       ['mario_question_block', 'Super Mario ? Block', 'arcade', 'pixel'],
@@ -151,6 +152,7 @@ describe('Procedural Instant-Load Presets', () => {
       ['planet_moon', 'Moon', 'planets', 'smooth'],
       ['planet_mars', 'Mars', 'planets', 'smooth'],
       ['planet_jupiter', 'Jupiter', 'planets', 'smooth'],
+      ['face_cube_trump', 'Trump Face Cube', 'faces', 'smooth'],
     ]);
     expect(BUILTIN_PRESETS.every((p) => isCuratedSamplePreset(p.id))).toBe(true);
     for (const hidden of [

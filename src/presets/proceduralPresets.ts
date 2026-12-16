@@ -12,6 +12,7 @@ export type PresetId =
   | 'minecraft_crafting_table'
   | 'minecraft_grass_block'
   | 'technoblade_head'
+  | 'face_cube_trump'
   | `planet_${PlanetId}`
   | 'dayton_dodge'
   | 'graticule_globe'
@@ -19,12 +20,13 @@ export type PresetId =
   | 'ref_minerboxes'
   | 'calibration';
 
-export type SamplePresetGroupId = 'arcade' | 'minecraft' | 'planets';
+export type SamplePresetGroupId = 'arcade' | 'minecraft' | 'planets' | 'faces';
 
 export const SAMPLE_PRESET_GROUPS: readonly { readonly id: SamplePresetGroupId; readonly label: string }[] = [
   { id: 'arcade', label: 'Arcade & Classic' },
   { id: 'minecraft', label: 'Minecraft' },
   { id: 'planets', label: 'Pocket Planets' },
+  { id: 'faces', label: 'Face Cubes' },
 ];
 
 export interface BuiltinPresetMeta {
@@ -38,7 +40,7 @@ export interface BuiltinPresetMeta {
   readonly group?: SamplePresetGroupId;
 }
 
-/** Public `Sample` dropdown: 10 curated presets across Arcade & Classic, Minecraft, and Pocket Planets. */
+/** Public `Sample` dropdown: 11 curated presets across Arcade & Classic, Minecraft, Pocket Planets, and Face Cubes. */
 export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
   {
     id: 'mario_question_block',
@@ -110,6 +112,16 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
     isInstant: false,
     group: 'planets' as const,
   })),
+  {
+    id: 'face_cube_trump',
+    label: 'Trump Face Cube',
+    shortDesc: 'Bundled 4:3 cross-net photographic portrait with copyable AI prompt',
+    kind: 'cube',
+    samplingMode: 'smooth',
+    badge: '4:3',
+    isInstant: false,
+    group: 'faces',
+  },
 ];
 
 /** Dev/reference presets kept for Diagnostics and automated verification, never listed in the public Sample dropdown. */

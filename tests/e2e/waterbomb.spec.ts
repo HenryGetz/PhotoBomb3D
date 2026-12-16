@@ -257,13 +257,20 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     const initState = await page.evaluate(() =>
       (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
     );
-    expect(initState.activePreset).toBe('mario_question_block');
-    expect(initState.samplingMode).toBe('pixel');
+    expect(initState.activePreset).toBe('planet_earth');
+    expect(initState.samplingMode).toBe('smooth');
+    expect(initState.panoResolution).toBe('1024x512');
     expect(initState.keepFrontSeamFree).toBe(true);
     expect(initState.blowholeFace).toBe('bottom');
     expect(initState.poleRollDeg).toBe(270);
     expect(initState.inflationMode).toBe('real_paper');
     expect(initState.showSeamMap).toBe(false);
+    await expect(page.getByLabel('Load sample')).toHaveValue('planet_earth');
+
+    // Startup default is the Earth globe; switch to the ? Block cube sample for face-mapping controls.
+    await page.getByLabel('Load sample').selectOption('mario_question_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(120);
     await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
 
     await expect(page.locator('.brand-title')).toHaveText('PhotoBomb3D');
@@ -559,6 +566,43 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(afterCrossDropState.blowholeFace).toBe('bottom');
     expect(afterCrossDropState.poleRollDeg).toBe(270);
 
+    // 7b. Global drag-drop anywhere (topbar) and clipboard image paste anywhere
+    await page.evaluate((bytes) => {
+      const file = new File([new Uint8Array(bytes)], 'topbar-drop-pano.png', {
+        type: 'image/png',
+      });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const target = document.querySelector('.topbar')!;
+      target.dispatchEvent(
+        new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+      target.dispatchEvent(
+        new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+      target.dispatchEvent(
+        new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+    }, panoBuffer);
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('artwork-dropzone')).toContainText('topbar-drop-pano.png');
+    await expect(page.getByText('360° sphere')).toBeVisible();
+
+    await page.evaluate((bytes) => {
+      const file = new File([new Uint8Array(bytes)], 'clipboard-cross-net.png', {
+        type: 'image/png',
+      });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const target = document.querySelector('.topbar')!;
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: dt });
+      target.dispatchEvent(event);
+    }, crossNetBuffer);
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await expect(page.getByTestId('artwork-dropzone')).toContainText('clipboard-cross-net.png');
+    await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
+
     // 8. Check Adjust input layout tabs & restore Calibration/Dayton
     await page.getByRole('button', { name: 'Adjust input layout' }).click();
     await page.getByRole('button', { name: 'Cross net', exact: true }).click();
@@ -613,6 +657,10 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
+
+    // Startup defaults to the Earth globe; switch to a cube sample to expose face-mapping controls.
+    await page.getByLabel('Load sample').selectOption('mario_question_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
 
     // Uncheck first so we verify switching to dayton_dodge automatically restores seam-free default
     await page.getByLabel('Keep front face seam-free').uncheck();
@@ -777,6 +825,10 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
 
+    // Startup defaults to the Earth globe; switch to a cube sample to expose cube-face orientation controls.
+    await page.getByLabel('Load sample').selectOption('mario_question_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+
     // Whole-cube rigid Rotate 90° cycles all 6 faces together in SO(3) while preserving seam-free alignment & SSIM
     await page.getByTestId('mini-net-face-front').click();
     const rotCycleExpected: ReadonlyArray<{ blowhole: string; roll: number }> = [
@@ -841,10 +893,12 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
 
-    // 1. Startup default is Super Mario ? Block (instant pixel art); Sample dropdown exposes exactly 10 curated presets.
+    // 1. Startup default is the bundled Earth globe (smooth 360° map); Sample dropdown exposes exactly 11 curated presets.
     let st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
-    expect(st.activePreset).toBe('mario_question_block');
-    expect(st.samplingMode).toBe('pixel');
+    expect(st.activePreset).toBe('planet_earth');
+    expect(st.samplingMode).toBe('smooth');
+    expect(st.panoResolution).toBe('1024x512');
+    expect(st.panoRot).toEqual({ yawDeg: -90, pitchDeg: 0, rollDeg: 0 });
     const sampleOptions = await page.getByLabel('Load sample').evaluate((el) => {
       const select = el as HTMLSelectElement;
       return {
@@ -856,14 +910,18 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
         allValues: Array.from(select.options).map((option) => option.value),
       };
     });
-    expect(sampleOptions.value).toBe('mario_question_block');
+    expect(sampleOptions.value).toBe('planet_earth');
     expect(sampleOptions.groups.map((g) => g.label)).toEqual([
       'Arcade & Classic',
       'Minecraft',
       'Pocket Planets',
+      'Face Cubes',
     ]);
-    expect(sampleOptions.groups.map((g) => g.values.length)).toEqual([3, 3, 4]);
-    expect(sampleOptions.allValues).toHaveLength(10);
+    expect(sampleOptions.groups.map((g) => g.values.length)).toEqual([3, 3, 4, 1]);
+    expect(sampleOptions.allValues).toHaveLength(11);
+    expect(sampleOptions.groups.find((g) => g.label === 'Face Cubes')!.values).toEqual([
+      'face_cube_trump',
+    ]);
     for (const removed of [
       'dayton_dodge',
       'graticule_globe',
@@ -873,6 +931,15 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     ]) {
       expect(sampleOptions.allValues).not.toContain(removed);
     }
+    await page.screenshot({ path: 'output/e2e-default-earth.png' });
+
+    // 1a. Super Mario ? Block still loads instantly as crisp pixel art.
+    await page.getByLabel('Load sample').selectOption('mario_question_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(120);
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('mario_question_block');
+    expect(st.samplingMode).toBe('pixel');
     await page.screenshot({ path: 'output/e2e-mario-qblock.png' });
 
     // 1b. New Super Mario Brick Block (pixel mode, terracotta masonry tile)
@@ -914,6 +981,48 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     bakeSeq = await page.evaluate(
       () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
     );
+
+    // 1d. Trump Face Cube (bundled 4:3 cross-net photo, seam-free front, local prompt copy).
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const faceCubeResponse = page.waitForResponse(
+      (res) => res.url().includes('/presets/face-cube-trump.jpg') && res.status() === 200,
+    );
+    await page.getByLabel('Load sample').selectOption('face_cube_trump');
+    await faceCubeResponse;
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(180);
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('face_cube_trump');
+    expect(st.samplingMode).toBe('smooth');
+    expect(st.blowholeFace).toBe('bottom');
+    expect(st.poleRollDeg).toBe(270);
+    expect(st.keepFrontSeamFree).toBe(true);
+    await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
+    const faceCubeStats = await computeWebGLFaceStats(page, 64, 4);
+    expect(faceCubeStats.front!.nonBlackPct).toBeGreaterThan(90);
+    await page.screenshot({ path: 'output/e2e-face-cube-3d.png' });
+
+    // Copy AI Face Cube prompt: verbatim file contents + 2.5s copied feedback.
+    const copyPromptButton = page.getByTestId('btn-copy-facecube-prompt');
+    await expect(copyPromptButton).toContainText('Make your own face cube (Copy AI prompt)');
+    await page.getByTestId('btn-facecube-prompt-help').click();
+    await expect(page.getByTestId('facecube-prompt-help')).toHaveText(
+      'Attach any portrait photo + paste this prompt into your AI image generator, then drop the 4:3 result above.',
+    );
+    await page.getByTestId('btn-facecube-prompt-help').click();
+    await copyPromptButton.click();
+    await expect(copyPromptButton).toContainText('Copied! Paste with any photo');
+    const copiedPrompt = await page.evaluate(() => navigator.clipboard.readText());
+    expect(copiedPrompt).toBe(fs.readFileSync('facecube-prompt.txt', 'utf8'));
+    await page.screenshot({ path: 'output/e2e-face-cube-copied.png' });
+
+    // 2D Print Sheet preview for the face cube.
+    await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
+    await page.waitForTimeout(240);
+    await expect(page.locator('.sheet-paper-page')).toBeVisible();
+    await page.screenshot({ path: 'output/e2e-face-cube-2d.png' });
+    await page.getByRole('button', { name: '3D Cube', exact: true }).click();
+    await page.waitForTimeout(140);
 
     await page.getByLabel('Load sample').selectOption('minecraft_grass_block');
     bakeSeq = await waitNextBake(page, bakeSeq);
@@ -1139,7 +1248,17 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.goto('/');
     await waitForInitialBake(page);
 
-    // 1. Pocket Planets group: 4 bundled 2:1 NASA/Solar System Scope maps with smooth sampling.
+    // 0. Startup default is the bundled Earth globe (smooth 2:1 equirectangular map).
+    const startupPlanet = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+    );
+    expect(startupPlanet.activePreset).toBe('planet_earth');
+    expect(startupPlanet.samplingMode).toBe('smooth');
+    expect(startupPlanet.panoResolution).toBe('1024x512');
+    expect(startupPlanet.panoRot).toEqual({ yawDeg: -90, pitchDeg: 0, rollDeg: 0 });
+    await page.screenshot({ path: 'output/e2e-planet-earth-3d.png' });
+
+    // 1. Pocket Planets group: bundled 2:1 NASA/Solar System Scope maps with smooth sampling.
     const planetCases = [
       { id: 'earth', yaw: -90 },
       { id: 'moon', yaw: -90 },
@@ -1147,6 +1266,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       { id: 'jupiter', yaw: -135 },
     ] as const;
     for (const planet of planetCases) {
+      if (planet.id === 'earth') continue;
       const assetResponse = page.waitForResponse(
         (res) => res.url().includes(`/planets/${planet.id}.jpg`) && res.status() === 200,
         { timeout: 20000 },
@@ -1162,7 +1282,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(st.panoResolution).toBe('1024x512');
       expect(st.panoRot.yawDeg).toBe(planet.yaw);
       expect(st.hasBake).toBe(true);
-      if (planet.id === 'earth' || planet.id === 'jupiter') {
+      if (planet.id === 'jupiter') {
         await page.screenshot({ path: `output/e2e-planet-${planet.id}-3d.png` });
       }
     }
@@ -1327,9 +1447,10 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
         optionCount: (document.querySelector('select.sample-select') as HTMLSelectElement).options.length,
         sampleValue: (document.querySelector('select.sample-select') as HTMLSelectElement).value,
       }));
-      expect(mobileStartup.state.activePreset).toBe('mario_question_block');
-      expect(mobileStartup.optionCount).toBe(10);
-      expect(mobileStartup.sampleValue).toBe('mario_question_block');
+      expect(mobileStartup.state.activePreset).toBe('planet_earth');
+      expect(mobileStartup.state.samplingMode).toBe('smooth');
+      expect(mobileStartup.optionCount).toBe(11);
+      expect(mobileStartup.sampleValue).toBe('planet_earth');
       await expect(page.getByTestId('fold-caption')).toHaveCount(0);
       const mobileControlType = await page.evaluate(() => {
         const select = document.querySelector<HTMLSelectElement>('select.sample-select')!;
@@ -1352,6 +1473,16 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(mobileSectionTitleHidden).toBe(true);
 
       await page.screenshot({ path: 'output/e2e-mobile-3d.png' });
+
+      // 1b. Mobile copy AI Face Cube prompt feedback + exact clipboard contents.
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      const mobileCopyButton = page.getByTestId('btn-copy-facecube-prompt');
+      await expect(mobileCopyButton).toContainText('Make your own face cube (Copy AI prompt)');
+      await mobileCopyButton.click();
+      await expect(mobileCopyButton).toContainText('Copied! Paste with any photo');
+      const mobileCopiedPrompt = await page.evaluate(() => navigator.clipboard.readText());
+      expect(mobileCopiedPrompt).toBe(fs.readFileSync('facecube-prompt.txt', 'utf8'));
+      await page.screenshot({ path: 'output/e2e-mobile-face-copy.png' });
 
       // 2. Load relative public asset preset under /photobomb3d/ subpath
       await loadInternalPreset(page, 'dayton_dodge');

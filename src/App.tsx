@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
   Download,
   FileText,
   Github,
@@ -58,6 +59,8 @@ import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.t
 import { readCachedPresetBake, writeCachedPresetBake } from './baker/presetBakeCache.ts';
 import {
   BUILTIN_PRESETS,
+  FACE_CUBE_PROMPT,
+  FACE_CUBE_PROMPT_HELP,
   SAMPLE_PRESET_GROUPS,
   generateClassicD6DieFaces,
   generateMarioBrickBlockFaces,
@@ -199,7 +202,7 @@ function buildDiffHeatmapFaces(
 export const App: React.FC = () => {
   // Texture input state
   const [inputTab, setInputTab] = useState<InputTab>('presets');
-  const [activePreset, setActivePreset] = useState<PresetId>('mario_question_block');
+  const [activePreset, setActivePreset] = useState<PresetId>('planet_earth');
   const [blowholeFace, setBlowholeFace] = useState<CubeFaceId>(
     () => findOrientationForSlotTarget('front', 'right').blowholeFace,
   );
@@ -244,11 +247,9 @@ export const App: React.FC = () => {
 
   // Equirectangular state
   const [panoRaw, setPanoRaw] = useState<RgbaBuffer | null>(null);
-  const [panoRot, setPanoRot] = useState<EquirectangularRotation>({
-    yawDeg: 0,
-    pitchDeg: 0,
-    rollDeg: 0,
-  });
+  const [panoRot, setPanoRot] = useState<EquirectangularRotation>(
+    () => getPlanetPresetMeta('earth').defaultRotation,
+  );
 
   // Direct flat-sheet override (for Ground-Truth PDF References)
   const [directSheetOverride, setDirectSheetOverride] = useState<RgbaBuffer | null>(null);
@@ -332,7 +333,10 @@ export const App: React.FC = () => {
     null,
   );
   const [assetLoadingLabel, setAssetLoadingLabel] = useState<string | null>(null);
+  const [faceCubePromptCopied, setFaceCubePromptCopied] = useState(false);
+  const [showFaceCubePromptHelp, setShowFaceCubePromptHelp] = useState(false);
   const exportToastTimerRef = useRef<number | null>(null);
+  const faceCubePromptCopiedTimerRef = useRef<number | null>(null);
   const [verificationReport, setVerificationReport] = useState<RoundTripVerificationReport | null>(
     null,
   );
@@ -470,10 +474,48 @@ export const App: React.FC = () => {
     setAssetLoadingLabel(null);
   }, []);
 
+  // Load the startup Earth globe (the default sample) once, keeping the viewport flat
+  // and the studio spinner visible until the bundled 2:1 map is ready to bake.
+  useEffect(() => {
+    if (inputTab !== 'presets' || activePreset !== 'planet_earth' || panoRaw !== null) return;
+    let cancelled = false;
+    const planet = getPlanetPresetMeta('earth');
+    setPanoRot(planet.defaultRotation);
+    const token = beginAssetLoading(`Loading ${planet.label}...`);
+    void (async () => {
+      await yieldForPaintFrame();
+      try {
+        const loaded = await loadPlanetPanorama(planet, (path) =>
+          loadImageElementToRgba(resolveStaticAssetUrl(path)),
+        );
+        if (cancelled) return;
+        endAssetLoadingIfCurrent(token);
+        setPanoRaw(loaded.buffer);
+      } catch {
+        if (cancelled) return;
+        endAssetLoadingIfCurrent(token);
+        setPanoRaw(generatePlanetFallbackPanorama(planet.id, 1024, 512));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      endAssetLoadingIfCurrent(token);
+    };
+  }, [
+    activePreset,
+    inputTab,
+    panoRaw,
+    beginAssetLoading,
+    endAssetLoadingIfCurrent,
+  ]);
+
   useEffect(() => {
     return () => {
       if (exportToastTimerRef.current !== null) {
         window.clearTimeout(exportToastTimerRef.current);
+      }
+      if (faceCubePromptCopiedTimerRef.current !== null) {
+        window.clearTimeout(faceCubePromptCopiedTimerRef.current);
       }
       if (foldTweenRafRef.current !== null) {
         cancelAnimationFrame(foldTweenRafRef.current);
@@ -590,29 +632,42 @@ export const App: React.FC = () => {
     effectiveSamplingMode,
   ]);
 
-  // Deterministic cache key for the default Super Mario ? Block preview bake.
-  // Only matches untouched procedural faces + default transforms at identical bake settings.
+  // Deterministic cache key for repeat preview bakes of the default Earth globe and
+  // Super Mario ? Block. Only matches untouched preset inputs at identical bake settings.
   const presetBakeCacheKey = useMemo<string | null>(() => {
     if (
       inputTab !== 'presets' ||
-      activePreset !== 'mario_question_block' ||
       activeMinecraftBlock !== null ||
-      directSheetOverride !== null ||
-      activeSource?.mode !== 'cube'
+      directSheetOverride !== null
     ) {
       return null;
     }
-    if (rawFaces !== generateMarioQuestionBlockFaces(256)) return null;
-    if (!areFaceTransformsDefault(faceTransforms)) return null;
+    const isDefaultMario =
+      activePreset === 'mario_question_block' &&
+      activeSource?.mode === 'cube' &&
+      rawFaces === generateMarioQuestionBlockFaces(256) &&
+      areFaceTransformsDefault(faceTransforms);
+    const earthRotation = getPlanetPresetMeta('earth').defaultRotation;
+    const isDefaultEarth =
+      activePreset === 'planet_earth' &&
+      activeSource?.mode === 'equirectangular' &&
+      panoRot.yawDeg === earthRotation.yawDeg &&
+      panoRot.pitchDeg === earthRotation.pitchDeg &&
+      panoRot.rollDeg === earthRotation.rollDeg;
+    if (!isDefaultMario && !isDefaultEarth) return null;
 
     return [
-      'v=1',
+      'v=2',
+      `preset=${isDefaultMario ? 'mario_question_block' : 'planet_earth'}`,
       `res=${previewBakeResolution}`,
       `sheet=${printLayout.sheetMm.toFixed(4)}`,
       `bleed=${bleedMm}`,
       `ss=${previewSupersample}`,
       `bh=${blowholeFace}`,
       `roll=${poleRollDeg}`,
+      ...(isDefaultEarth
+        ? [`pano=${panoRot.yawDeg},${panoRot.pitchDeg},${panoRot.rollDeg}`]
+        : []),
       `sample=${effectiveSamplingMode}`,
     ].join('&');
   }, [
@@ -629,6 +684,7 @@ export const App: React.FC = () => {
     previewSupersample,
     blowholeFace,
     poleRollDeg,
+    panoRot,
     effectiveSamplingMode,
   ]);
 
@@ -760,6 +816,20 @@ export const App: React.FC = () => {
         setDirectSheetOverride(null);
         setPanoRaw(generateGraticuleGlobePanorama(1024, 512));
         setPanoRot({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+      } else if (preset === 'face_cube_trump') {
+        const buf = await loadImageElementToRgba(
+          resolveStaticAssetUrl('presets/face-cube-trump.jpg'),
+        );
+        if (seq !== presetLoadSeqRef.current) return;
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setCrossNetRaw(buf);
+        setRawFaces(extractCrossNetFaces(buf, { layout: '4x3', insetPct: 0.25 }));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
       } else if (preset === 'dayton_dodge') {
         const buf = await loadImageElementToRgba(
           resolveStaticAssetUrl('presets/dayton-dodge-cube.jpg'),
@@ -1725,6 +1795,48 @@ export const App: React.FC = () => {
     );
   }, [handleExportPdf, paperFormat]);
 
+  const handleCopyFaceCubePrompt = useCallback(async () => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(FACE_CUBE_PROMPT);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = FACE_CUBE_PROMPT;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.top = '-9999px';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, textarea.value.length);
+        copied = document.execCommand('copy');
+        textarea.remove();
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      showExportFeedback('error', 'Could not copy prompt. Please try again.');
+      return;
+    }
+    setFaceCubePromptCopied(true);
+    if (faceCubePromptCopiedTimerRef.current !== null) {
+      window.clearTimeout(faceCubePromptCopiedTimerRef.current);
+    }
+    faceCubePromptCopiedTimerRef.current = window.setTimeout(() => {
+      setFaceCubePromptCopied(false);
+      faceCubePromptCopiedTimerRef.current = null;
+    }, 2500);
+  }, [showExportFeedback]);
+
   const handleExportImage = useCallback(
     async (mime: 'image/png' | 'image/jpeg') => {
       setIsExporting(true);
@@ -1841,6 +1953,84 @@ export const App: React.FC = () => {
       setInputTab('cross');
     }
   }, [rawFaces, applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms]);
+
+  // Accept image drops and clipboard image pastes anywhere in the studio, not only on the
+  // artwork dropzone or main viewport. Text paste in inputs/editors is left untouched.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isFileDrag = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+    const setDragActive = (active: boolean) => {
+      setIsDraggingViewport(active);
+      setIsDraggingDropzone(active);
+    };
+    const onDragEnter = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      setDragActive(true);
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      setDragActive(true);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      if (e.relatedTarget === null) setDragActive(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      const files = e.dataTransfer ? Array.from(e.dataTransfer.files) : [];
+      if (files.length === 0) return;
+      e.preventDefault();
+      setDragActive(false);
+      void handleSmartDropFiles(files);
+    };
+    const onDragEnd = () => setDragActive(false);
+    const onPaste = (e: ClipboardEvent) => {
+      const clipboard = e.clipboardData;
+      if (!clipboard) return;
+      const files: File[] = [];
+      const pushFile = (file: File | null) => {
+        if (!file || !file.type.startsWith('image/')) return;
+        if (!file.name) {
+          files.push(
+            new File([file], `pasted-image-${files.length + 1}.png`, { type: file.type }),
+          );
+        } else {
+          files.push(file);
+        }
+      };
+      if (clipboard.files && clipboard.files.length > 0) {
+        for (const file of Array.from(clipboard.files)) pushFile(file);
+      }
+      if (files.length === 0 && clipboard.items) {
+        for (const item of Array.from(clipboard.items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            pushFile(item.getAsFile());
+          }
+        }
+      }
+      if (files.length === 0) return;
+      e.preventDefault();
+      void handleSmartDropFiles(files);
+    };
+
+    window.addEventListener('dragenter', onDragEnter, true);
+    window.addEventListener('dragover', onDragOver, true);
+    window.addEventListener('dragleave', onDragLeave, true);
+    window.addEventListener('drop', onDrop, true);
+    window.addEventListener('dragend', onDragEnd, true);
+    window.addEventListener('paste', onPaste, true);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter, true);
+      window.removeEventListener('dragover', onDragOver, true);
+      window.removeEventListener('dragleave', onDragLeave, true);
+      window.removeEventListener('drop', onDrop, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+      window.removeEventListener('paste', onPaste, true);
+    };
+  }, [handleSmartDropFiles]);
 
   const cycleMobileSheetSnap = useCallback(() => {
     setMobileSheetSnap((cur) =>
@@ -2342,18 +2532,6 @@ export const App: React.FC = () => {
             <label
               className={`dropzone ${isDraggingDropzone ? 'drag-active' : ''}`}
               data-testid="artwork-dropzone"
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDraggingDropzone(true);
-              }}
-              onDragLeave={() => setIsDraggingDropzone(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDraggingDropzone(false);
-                if (e.dataTransfer.files.length > 0) {
-                  void handleSmartDropFiles(e.dataTransfer.files);
-                }
-              }}
             >
               <Upload size={17} />
               <div style={{ color: 'var(--text)', fontWeight: 600 }}>
@@ -2366,7 +2544,7 @@ export const App: React.FC = () => {
                   ? `Loaded: ${uploadedLabel}`
                   : isTouchOrMobile
                     ? 'Tap to choose from Photos or Files'
-                    : 'Click to upload or drop onto the cube'}
+                    : 'Click, drop, or paste anywhere'}
               </div>
               <input
                 type="file"
@@ -2427,6 +2605,52 @@ export const App: React.FC = () => {
               <Box size={13} />
               <span>Minecraft Blocks &amp; Heads…</span>
             </button>
+
+            <div className="face-cube-cta">
+              <div className="face-cube-cta-row">
+                <button
+                  type="button"
+                  className={`btn btn-sm mc-browse-btn face-cube-copy-btn ${
+                    faceCubePromptCopied ? 'is-copied' : ''
+                  } ${
+                    inputTab === 'presets' && activePreset === 'face_cube_trump'
+                      ? 'is-contextual'
+                      : ''
+                  }`}
+                  data-testid="btn-copy-facecube-prompt"
+                  title={FACE_CUBE_PROMPT_HELP}
+                  onClick={() => {
+                    void handleCopyFaceCubePrompt();
+                  }}
+                >
+                  {faceCubePromptCopied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>
+                    {faceCubePromptCopied
+                      ? 'Copied! Paste with any photo'
+                      : 'Make your own face cube (Copy AI prompt)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="face-cube-help-btn"
+                  data-testid="btn-facecube-prompt-help"
+                  aria-label="How to make your own face cube"
+                  aria-expanded={showFaceCubePromptHelp}
+                  onClick={() => setShowFaceCubePromptHelp((v) => !v)}
+                >
+                  ?
+                </button>
+              </div>
+              {showFaceCubePromptHelp && (
+                <div
+                  className="face-cube-help-popover"
+                  data-testid="facecube-prompt-help"
+                  role="note"
+                >
+                  {FACE_CUBE_PROMPT_HELP}
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -3210,28 +3434,10 @@ export const App: React.FC = () => {
         </aside>
 
         {/* Main Hero Viewport */}
-        <main
-          className="main-area"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDraggingViewport(true);
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setIsDraggingViewport(false);
-            }
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDraggingViewport(false);
-            if (e.dataTransfer.files.length > 0) {
-              void handleSmartDropFiles(e.dataTransfer.files);
-            }
-          }}
-        >
+        <main className="main-area">
           <div className="viewport-stage">
             {isDraggingViewport && (
-              <div className="viewport-drop-overlay">Drop image onto the origami cube</div>
+              <div className="viewport-drop-overlay">Drop image anywhere</div>
             )}
 
             {/* Top-Right View options Popover (closed by default) */}
