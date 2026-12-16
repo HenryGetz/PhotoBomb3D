@@ -492,7 +492,7 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
     const isNarrow = stageSize.w < 640;
     const padX = isNarrow ? 28 : 56;
     const padTop = isNarrow ? 16 : 28;
-    const padBottom = isNarrow ? 114 : 88;
+    const padBottom = isNarrow ? (includeDuplexBackGuide ? 114 : 76) : 88;
 
     const availW = Math.max(180, stageSize.w - padX);
     const availH = Math.max(220, stageSize.h - padTop - padBottom);
@@ -500,7 +500,7 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
     const w = Math.max(160, Math.floor(pageWidthPts * fitScale));
     const h = Math.round(w / aspect);
     return { pageDisplayW: w, pageDisplayH: h, pageScale: w / pageWidthPts };
-  }, [resolvedLayout, stageSize, zoomMode]);
+  }, [resolvedLayout, stageSize, zoomMode, includeDuplexBackGuide]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -581,7 +581,10 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
   const showFooterOnPage = isBackGuide || includeFooterInstructions;
 
   return (
-    <div className="sheet-print-stage" data-testid="sheet-inspector-2d">
+    <div
+      className={`sheet-print-stage ${includeDuplexBackGuide ? '' : 'is-single-side'}`}
+      data-testid="sheet-inspector-2d"
+    >
       <div className="sheet-preview-pane">
         <div ref={stageScrollRef} className="sheet-stage-scroll">
           <div className="sheet-stage-inner">
@@ -673,7 +676,7 @@ export const SheetInspector2D: React.FC<SheetInspector2DProps> = ({
         </div>
 
         <div
-          className="sheet-floating-pill"
+          className={`sheet-floating-pill ${includeDuplexBackGuide ? '' : 'is-single-side'}`}
           data-testid="sheet-floating-pill"
           role="toolbar"
           aria-label="Print sheet preview controls"

@@ -544,7 +544,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
           <div className="mc-header-main">
             <div className="mc-modal-title-group">
               <h2 id="mc-modal-title" className="mc-modal-title">
-                Minecraft Block Library
+                Minecraft Blocks &amp; Heads
               </h2>
               <span className="mc-modal-subtitle">
                 {activeTab === 'blocks'
@@ -580,7 +580,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
               type="button"
               className="mc-close-btn"
               data-testid="mc-modal-close"
-              aria-label="Close Minecraft Block Library"
+              aria-label="Close Minecraft Blocks & Heads"
               onClick={requestClose}
             >
               <X size={16} />

@@ -1052,6 +1052,7 @@ const CUBIC_PARENTS = new Set([
 export function isCubicCatalogModel(id: string, model: MinecraftBlockModel): boolean {
   const cleanId = normalizeModelId(id);
   if (ABSTRACT_OR_TEMPLATE_MODELS.has(cleanId)) return false;
+  if (cleanId === 'glass' || cleanId.endsWith('_stained_glass')) return false;
   if (NON_CUBIC_ID_PATTERN.test(cleanId)) return false;
 
   const parent = model.parent ? normalizeModelId(model.parent) : '';
@@ -1138,7 +1139,6 @@ const LEGACY_CURATED_BLOCKS: readonly LegacyBlockEntry[] = [
   { id: 'snow', name: 'Snow Block', previewTexture112: 'snow', availableIn189: true },
   { id: 'ice', name: 'Ice', previewTexture112: 'ice', availableIn189: true },
   { id: 'packed_ice', name: 'Packed Ice', previewTexture112: 'ice_packed', availableIn189: true },
-  { id: 'glass', name: 'Glass', previewTexture112: 'glass', availableIn189: true },
   { id: 'diamond_ore', name: 'Diamond Ore', previewTexture112: 'diamond_ore', availableIn189: true },
   { id: 'emerald_ore', name: 'Emerald Ore', previewTexture112: 'emerald_ore', availableIn189: true },
   { id: 'gold_ore', name: 'Gold Ore', previewTexture112: 'gold_ore', availableIn189: true },
@@ -1155,7 +1155,6 @@ const LEGACY_CURATED_BLOCKS: readonly LegacyBlockEntry[] = [
   { id: 'redstone_block', name: 'Block of Redstone', previewTexture112: 'redstone_block', availableIn189: true },
   { id: 'coal_block', name: 'Block of Coal', previewTexture112: 'coal_block', availableIn189: true },
   { id: 'lit_redstone_lamp', name: 'Redstone Lamp (Lit)', previewTexture112: 'redstone_lamp_on', availableIn189: true },
-  { id: 'beacon', name: 'Beacon', previewTexture112: 'beacon', availableIn189: true },
   { id: 'jukebox', name: 'Jukebox', previewTexture112: 'jukebox_side', availableIn189: true },
   { id: 'noteblock', name: 'Note Block', previewTexture112: 'noteblock', availableIn189: true },
   { id: 'dispenser', name: 'Dispenser', previewTexture112: 'dispenser_front_horizontal', availableIn189: true },

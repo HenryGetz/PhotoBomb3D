@@ -6,16 +6,26 @@ import { PLANET_PRESETS, planetPresetId, type PlanetId } from './planetPresets.t
 export { generateProceduralGrassCubeFaces };
 
 export type PresetId =
-  | 'minecraft_crafting_table'
   | 'mario_question_block'
-  | 'minecraft_grass_block'
+  | 'mario_brick_block'
   | 'classic_d6_die'
+  | 'minecraft_crafting_table'
+  | 'minecraft_grass_block'
+  | 'technoblade_head'
+  | `planet_${PlanetId}`
   | 'dayton_dodge'
   | 'graticule_globe'
-  | `planet_${PlanetId}`
   | 'ref_luhman16b'
   | 'ref_minerboxes'
   | 'calibration';
+
+export type SamplePresetGroupId = 'arcade' | 'minecraft' | 'planets';
+
+export const SAMPLE_PRESET_GROUPS: readonly { readonly id: SamplePresetGroupId; readonly label: string }[] = [
+  { id: 'arcade', label: 'Arcade & Classic' },
+  { id: 'minecraft', label: 'Minecraft' },
+  { id: 'planets', label: 'Pocket Planets' },
+];
 
 export interface BuiltinPresetMeta {
   readonly id: PresetId;
@@ -25,18 +35,11 @@ export interface BuiltinPresetMeta {
   readonly samplingMode: SamplingMode;
   readonly badge?: string;
   readonly isInstant: boolean;
+  readonly group?: SamplePresetGroupId;
 }
 
+/** Public `Sample` dropdown: 10 curated presets across Arcade & Classic, Minecraft, and Pocket Planets. */
 export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
-  {
-    id: 'minecraft_crafting_table',
-    label: 'Crafting Table',
-    shortDesc: 'Minecraft 16x16 workbench (upgrades live from CDN)',
-    kind: 'cube',
-    samplingMode: 'pixel',
-    badge: 'MC',
-    isInstant: true,
-  },
   {
     id: 'mario_question_block',
     label: 'Super Mario ? Block',
@@ -45,15 +48,17 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
     samplingMode: 'pixel',
     badge: '16x16',
     isInstant: true,
+    group: 'arcade',
   },
   {
-    id: 'minecraft_grass_block',
-    label: 'Grass Block',
-    shortDesc: '16x16 procedural plains grass & dirt cube',
+    id: 'mario_brick_block',
+    label: 'Super Mario Brick Block',
+    shortDesc: '16x16 terracotta masonry brick with dark mortar seams',
     kind: 'cube',
     samplingMode: 'pixel',
     badge: '16x16',
     isInstant: true,
+    group: 'arcade',
   },
   {
     id: 'classic_d6_die',
@@ -63,7 +68,52 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
     samplingMode: 'smooth',
     badge: 'D6',
     isInstant: true,
+    group: 'arcade',
   },
+  {
+    id: 'minecraft_crafting_table',
+    label: 'Crafting Table',
+    shortDesc: 'Minecraft 16x16 workbench (upgrades live from CDN)',
+    kind: 'cube',
+    samplingMode: 'pixel',
+    badge: 'MC',
+    isInstant: true,
+    group: 'minecraft',
+  },
+  {
+    id: 'minecraft_grass_block',
+    label: 'Grass Block',
+    shortDesc: '16x16 procedural plains grass & dirt cube',
+    kind: 'cube',
+    samplingMode: 'pixel',
+    badge: '16x16',
+    isInstant: true,
+    group: 'minecraft',
+  },
+  {
+    id: 'technoblade_head',
+    label: "Technoblade's Head",
+    shortDesc: 'Bundled 64x64 pixel skin with hat overlay composited',
+    kind: 'cube',
+    samplingMode: 'pixel',
+    badge: 'HEAD',
+    isInstant: true,
+    group: 'minecraft',
+  },
+  ...PLANET_PRESETS.map((planet) => ({
+    id: planetPresetId(planet.id),
+    label: planet.label,
+    shortDesc: planet.shortDesc,
+    kind: 'equirectangular' as const,
+    samplingMode: 'smooth' as const,
+    badge: '2:1',
+    isInstant: false,
+    group: 'planets' as const,
+  })),
+];
+
+/** Dev/reference presets kept for Diagnostics and automated verification, never listed in the public Sample dropdown. */
+const INTERNAL_PRESETS: readonly BuiltinPresetMeta[] = [
   {
     id: 'dayton_dodge',
     label: 'Dayton Head Cube',
@@ -80,15 +130,6 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
     samplingMode: 'smooth',
     isInstant: true,
   },
-  ...PLANET_PRESETS.map((planet) => ({
-    id: planetPresetId(planet.id),
-    label: planet.label,
-    shortDesc: planet.shortDesc,
-    kind: 'equirectangular' as const,
-    samplingMode: 'smooth' as const,
-    badge: '2:1',
-    isInstant: false,
-  })),
   {
     id: 'ref_luhman16b',
     label: 'Ref: Luhman 16B',
@@ -115,8 +156,14 @@ export const BUILTIN_PRESETS: readonly BuiltinPresetMeta[] = [
   },
 ];
 
+const ALL_PRESET_META: readonly BuiltinPresetMeta[] = [...BUILTIN_PRESETS, ...INTERNAL_PRESETS];
+
 export function getBuiltinPresetMeta(id: PresetId): BuiltinPresetMeta {
-  return BUILTIN_PRESETS.find((p) => p.id === id) ?? BUILTIN_PRESETS[0]!;
+  return ALL_PRESET_META.find((p) => p.id === id) ?? BUILTIN_PRESETS[0]!;
+}
+
+export function isCuratedSamplePreset(id: PresetId): boolean {
+  return BUILTIN_PRESETS.some((preset) => preset.id === id);
 }
 
 type Rgb = readonly [number, number, number];
@@ -251,6 +298,62 @@ export function generateMarioQuestionBlockFaces(faceSize = 256): CubeTextureFace
     right: makeSide(),
     top: makePlate(false),
     bottom: makePlate(true),
+  };
+}
+
+// ============================================================================
+// 1b. Super Mario Brick Block (16x16 NES/SNES terracotta masonry)
+// ============================================================================
+
+const BRICK_HIGHLIGHT: Rgb = [238, 132, 74];
+const BRICK_LIGHT: Rgb = [211, 96, 48];
+const BRICK_BASE: Rgb = [182, 72, 34];
+const BRICK_SHADE: Rgb = [132, 47, 22];
+const BRICK_MORTAR: Rgb = [45, 19, 15];
+const BRICK_MORTAR_EDGE: Rgb = [74, 32, 20];
+
+function hashBrickPixel(gx: number, gy: number, salt: number): number {
+  let h = (gx * 374761393 + gy * 668265263 + salt * 69069) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+/**
+ * Generates a crisp 16x16 classic brick-block tile across all 6 faces:
+ * 4 staggered terracotta courses with dark 1px mortar seams, variation per brick,
+ * and subtle top-left highlight shading on every brick.
+ */
+export function generateMarioBrickBlockFaces(faceSize = 256): CubeTextureFaces {
+  const makeFace = (): RgbaBuffer =>
+    renderPixelGrid16(faceSize, (gx, gy) => {
+      const course = Math.floor(gy / 4);
+      const rowInCourse = gy % 4;
+      if (rowInCourse === 3) {
+        return gx % 2 === 0 ? BRICK_MORTAR : BRICK_MORTAR_EDGE;
+      }
+      const courseShift = course % 2 === 0 ? 0 : 4;
+      const localX = (gx + 16 - courseShift) % 8;
+      if (localX === 0) return BRICK_MORTAR;
+
+      const brickCol = Math.floor((gx + 16 - courseShift) / 8);
+      const brickTone = hashBrickPixel(brickCol, course, 19);
+      const base = brickTone > 0.68 ? BRICK_LIGHT : BRICK_BASE;
+
+      // Subtle top-left highlight and lower-right shade inside each 7px brick face.
+      if (rowInCourse === 0) return mixRgb(base, BRICK_HIGHLIGHT, 0.46);
+      if (rowInCourse === 2) return mixRgb(base, BRICK_SHADE, 0.32);
+      if (localX === 1) return mixRgb(base, BRICK_HIGHLIGHT, 0.3);
+      if (localX === 7) return mixRgb(base, BRICK_SHADE, 0.26);
+      return base;
+    });
+
+  return {
+    top: makeFace(),
+    bottom: makeFace(),
+    front: makeFace(),
+    back: makeFace(),
+    left: makeFace(),
+    right: makeFace(),
   };
 }
 

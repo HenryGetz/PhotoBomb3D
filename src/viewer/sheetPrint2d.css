@@ -293,6 +293,48 @@
     padding: 16px 14px 112px;
   }
 
+  .sheet-print-stage.is-single-side .sheet-stage-inner {
+    padding: 12px 12px 68px;
+  }
+
+  .sheet-floating-pill.is-single-side {
+    bottom: 8px;
+    width: calc(100% - 16px);
+    max-width: calc(100% - 16px);
+    flex-wrap: nowrap;
+    border-radius: 999px;
+    padding: 5px 6px 5px 10px;
+    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sheet-floating-pill.is-single-side .sheet-pill-summary {
+    width: auto;
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
+    font-size: 9.5px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sheet-floating-pill.is-single-side .sheet-pill-controls {
+    width: auto;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .sheet-floating-pill.is-single-side .sheet-pill-seg-btn {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+
   .sheet-floating-pill {
     bottom: 10px;
     width: calc(100% - 20px);

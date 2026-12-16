@@ -41,6 +41,13 @@ type WindowWithHooks = Window & {
   };
 };
 
+async function loadInternalPreset(page: Page, presetId: string): Promise<void> {
+  await page.evaluate(
+    (id) => (window as unknown as WindowWithHooks).__waterbombTestHooks!.selectPreset(id),
+    presetId,
+  );
+}
+
 async function waitForInitialBake(page: Page): Promise<number> {
   await page.waitForFunction(() => {
     const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
@@ -235,8 +242,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
-    // Allow optional live CDN crafting table upgrade if reachable, staying on default preset
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(180);
     await waitForInitialBake(page);
     bakeSeq = await page.evaluate(
       () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
@@ -247,7 +253,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     const initState = await page.evaluate(() =>
       (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
     );
-    expect(initState.activePreset).toBe('minecraft_crafting_table');
+    expect(initState.activePreset).toBe('mario_question_block');
     expect(initState.samplingMode).toBe('pixel');
     expect(initState.keepFrontSeamFree).toBe(true);
     expect(initState.blowholeFace).toBe('bottom');
@@ -294,8 +300,9 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.waitForTimeout(120);
     await expect(page.getByTestId('fold-caption')).toContainText('Drag to orbit');
 
-    // 3. Switch to Calibration Cube & Verify Diagnostics telemetry + Seam-Free Calibration WebGL accuracy
-    await page.getByLabel('Load sample').selectOption('calibration');
+    // 3. Switch to Calibration Cube via Diagnostics & Verify telemetry + Seam-Free WebGL accuracy
+    await page.getByTestId('btn-diagnostics-menu').click();
+    await page.getByTestId('btn-load-calibration').click();
     bakeSeq = await waitNextBake(page, bakeSeq);
 
     await page.getByTestId('btn-diagnostics-menu').click();
@@ -350,8 +357,8 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mini-net-face-left')).toHaveClass(/has-blowhole/);
     await expect(page.getByLabel('Blowhole Placement')).toHaveValue('left');
 
-    // Restore Calibration preset (resets transforms + seam-free front), then test 3D simulator click
-    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    // Restore internal Dayton preset (resets transforms + seam-free front), then test 3D simulator click
+    await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByTestId('btn-view-options').click();
     await page.getByRole('button', { name: 'Real Paper', exact: true }).click();
@@ -394,7 +401,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.screenshot({ path: 'output/e2e-craft-mini-net-mapping.png' });
 
     // 5. Standard Calibration Cube (Keep front face seam-free UNCHECKED): Crisp + Soft Balloon WebGL 6-face accuracy
-    await page.getByLabel('Load sample').selectOption('calibration');
+    await loadInternalPreset(page, 'calibration');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByLabel('Keep front face seam-free').uncheck();
     bakeSeq = await waitNextBake(page, bakeSeq);
@@ -456,7 +463,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
     // 6. Reference PDFs in WebGL viewport
     await page.getByRole('button', { name: '3D Cube' }).click();
-    await page.getByLabel('Load sample').selectOption('ref_luhman16b');
+    await loadInternalPreset(page, 'ref_luhman16b');
     bakeSeq = await waitNextBake(page, bakeSeq);
     const luhmanWhitePct = await page.evaluate(() => {
       const faces = (window as unknown as WindowWithHooks).__waterbombTestHooks!.captureWebGLFaces(96);
@@ -472,7 +479,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     });
     expect(luhmanWhitePct).toBeLessThan(1.5);
 
-    await page.getByLabel('Load sample').selectOption('ref_minerboxes');
+    await loadInternalPreset(page, 'ref_minerboxes');
     bakeSeq = await waitNextBake(page, bakeSeq);
     const minerStats = await page.evaluate(() => {
       const faces = (window as unknown as WindowWithHooks).__waterbombTestHooks!.captureWebGLFaces(96);
@@ -545,7 +552,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByRole('button', { name: 'Adjust Input Layout' }).click();
 
     // 9. Print Sheet (2D) clean paper preview + Diagnostics Inspector + Calibration & Main PDF Download
-    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.getByRole('button', { name: 'Print Sheet (2D)' }).click();
     await page.waitForTimeout(220);
@@ -593,7 +600,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByLabel('Keep front face seam-free').uncheck();
     bakeSeq = await waitNextBake(page, bakeSeq);
 
-    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
 
     await expect(page.getByLabel('Keep front face seam-free')).toBeChecked();
@@ -804,7 +811,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     expect(errors).toEqual([]);
   });
 
-  test('verifies 4 instant presets, clean 2D paper preview & duplex toggle, Minecraft Block Selector, and crisp pixel PDF export', async ({
+  test('verifies curated Sample presets, brick & offline Technoblade, clean 2D paper preview, Minecraft Block Selector, and crisp pixel PDF export', async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -816,14 +823,79 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.goto('/');
     let bakeSeq = await waitForInitialBake(page);
 
-    // 1. Check all 4 instant presets + samplingMode
-    await page.getByLabel('Load sample').selectOption('mario_question_block');
-    bakeSeq = await waitNextBake(page, bakeSeq);
-    await page.waitForTimeout(120);
+    // 1. Startup default is Super Mario ? Block (instant pixel art); Sample dropdown exposes exactly 10 curated presets.
     let st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
     expect(st.activePreset).toBe('mario_question_block');
     expect(st.samplingMode).toBe('pixel');
+    const sampleOptions = await page.getByLabel('Load sample').evaluate((el) => {
+      const select = el as HTMLSelectElement;
+      return {
+        value: select.value,
+        groups: Array.from(select.querySelectorAll('optgroup')).map((group) => ({
+          label: group.label,
+          values: Array.from(group.querySelectorAll('option')).map((option) => option.value),
+        })),
+        allValues: Array.from(select.options).map((option) => option.value),
+      };
+    });
+    expect(sampleOptions.value).toBe('mario_question_block');
+    expect(sampleOptions.groups.map((g) => g.label)).toEqual([
+      'Arcade & Classic',
+      'Minecraft',
+      'Pocket Planets',
+    ]);
+    expect(sampleOptions.groups.map((g) => g.values.length)).toEqual([3, 3, 4]);
+    expect(sampleOptions.allValues).toHaveLength(10);
+    for (const removed of [
+      'dayton_dodge',
+      'graticule_globe',
+      'ref_luhman16b',
+      'ref_minerboxes',
+      'calibration',
+    ]) {
+      expect(sampleOptions.allValues).not.toContain(removed);
+    }
     await page.screenshot({ path: 'output/e2e-mario-qblock.png' });
+
+    // 1b. New Super Mario Brick Block (pixel mode, terracotta masonry tile)
+    await page.getByLabel('Load sample').selectOption('mario_brick_block');
+    bakeSeq = await waitNextBake(page, bakeSeq);
+    await page.waitForTimeout(120);
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('mario_brick_block');
+    expect(st.samplingMode).toBe('pixel');
+    const brickStats = await computeWebGLFaceStats(page, 48, 4);
+    expect(brickStats.front!.meanR).toBeGreaterThan(brickStats.front!.meanB + 30);
+    await page.screenshot({ path: 'output/e2e-mario-brick.png' });
+
+    // 1c. New Technoblade's Head (bundled 64x64 skin + hat overlay) loads offline with zero network wait.
+    const preTechnoBakeSeq = bakeSeq;
+    await page.context().setOffline(true);
+    await page.getByLabel('Load sample').selectOption('technoblade_head');
+    await page.waitForFunction(
+      (prev) => {
+        const s2 = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+        return (
+          !!s2 &&
+          s2.activePreset === 'technoblade_head' &&
+          s2.bakeCount > prev &&
+          !s2.isBaking &&
+          s2.hasBake
+        );
+      },
+      preTechnoBakeSeq,
+      { timeout: 15000 },
+    );
+    st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
+    expect(st.activePreset).toBe('technoblade_head');
+    expect(st.samplingMode).toBe('pixel');
+    const technoStats = await computeWebGLFaceStats(page, 48, 4);
+    expect(technoStats.front!.nonBlackPct).toBeGreaterThan(95);
+    await page.screenshot({ path: 'output/e2e-technoblade-offline.png' });
+    await page.context().setOffline(false);
+    bakeSeq = await page.evaluate(
+      () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
+    );
 
     await page.getByLabel('Load sample').selectOption('minecraft_grass_block');
     bakeSeq = await waitNextBake(page, bakeSeq);
@@ -897,7 +969,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.waitForTimeout(120);
     await expect(page.getByTestId('mc-featured-grid')).toHaveCount(0);
     await page.getByTestId('mc-block-tnt').click();
-    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+    await expect(page.getByRole('dialog', { name: 'Minecraft Blocks & Heads' })).toHaveCount(0, {
       timeout: 25000,
     });
     await page.waitForFunction(() => {
@@ -921,7 +993,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await expect(page.getByTestId('mc-block-beacon')).toHaveCount(0);
     await page.screenshot({ path: 'output/e2e-minecraft-command-search.png' });
     await page.getByTestId('mc-block-command_block').click();
-    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+    await expect(page.getByRole('dialog', { name: 'Minecraft Blocks & Heads' })).toHaveCount(0, {
       timeout: 25000,
     });
     await page.waitForFunction(() => {
@@ -931,8 +1003,14 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.screenshot({ path: 'output/e2e-command-block-3d.png' });
 
-    // Search "leaves" and verify grayscale foliage thumbnails are biome-tinted green while cherry stays pink/raw.
+    // Search "glass" and verify hollow glass / stained glass blocks are excluded from the cubic catalog.
     await page.getByTestId('btn-browse-minecraft').click();
+    await page.getByTestId('mc-block-search').fill('glass');
+    await page.waitForTimeout(180);
+    await expect(page.getByTestId('mc-block-glass')).toHaveCount(0);
+    await expect(page.getByTestId('mc-block-red_stained_glass')).toHaveCount(0);
+
+    // Search "leaves" and verify grayscale foliage thumbnails are biome-tinted green while cherry stays pink/raw.
     await page.getByTestId('mc-block-search').fill('leaves');
     await expect(page.getByTestId('mc-block-oak_leaves')).toBeVisible({ timeout: 25000 });
     for (const leafId of [
@@ -957,7 +1035,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByTestId('mc-block-search').fill('acacia_leaves');
     await page.waitForTimeout(120);
     await page.getByTestId('mc-block-acacia_leaves').click();
-    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+    await expect(page.getByRole('dialog', { name: 'Minecraft Blocks & Heads' })).toHaveCount(0, {
       timeout: 25000,
     });
     await page.waitForFunction(() => {
@@ -975,7 +1053,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await page.getByTestId('mc-block-search').fill('obsidian');
     await page.waitForTimeout(120);
     await page.getByTestId('mc-block-obsidian').click();
-    await expect(page.getByRole('dialog', { name: 'Minecraft Block Library' })).toHaveCount(0, {
+    await expect(page.getByRole('dialog', { name: 'Minecraft Blocks & Heads' })).toHaveCount(0, {
       timeout: 25000,
     });
     await page.waitForFunction(() => {
@@ -999,7 +1077,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     const pixelPdfDoc = await PDFDocument.load(fs.readFileSync('output/e2e-pixel-export.pdf'));
     expect(pixelPdfDoc.getPageCount()).toBe(1);
 
-    await page.getByLabel('Load sample').selectOption('dayton_dodge');
+    await loadInternalPreset(page, 'dayton_dodge');
     bakeSeq = await waitNextBake(page, bakeSeq);
     const smoothExportStart = Date.now();
     const smoothPdfPromise = page.waitForEvent('download');
@@ -1221,8 +1299,19 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(layoutMetrics.printRect.width).toBeGreaterThan(40);
       expect(layoutMetrics.mainTop).toBeLessThan(layoutMetrics.sidebarTop);
       expect(layoutMetrics.tabHeight).toBeGreaterThanOrEqual(40);
+      const mobileStartup = await page.evaluate(() => ({
+        state: (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState(),
+        optionCount: (document.querySelector('select.sample-select') as HTMLSelectElement).options.length,
+        sampleValue: (document.querySelector('select.sample-select') as HTMLSelectElement).value,
+      }));
+      expect(mobileStartup.state.activePreset).toBe('mario_question_block');
+      expect(mobileStartup.optionCount).toBe(10);
+      expect(mobileStartup.sampleValue).toBe('mario_question_block');
       await expect(page.getByTestId('fold-caption')).toContainText('Pinch to zoom');
       await expect(page.getByTestId('artwork-dropzone')).toContainText('Tap to choose from Photos or Files');
+      await expect(page.getByTestId('artwork-dropzone')).toContainText(
+        'Upload cube net, 360° map, or 6 images',
+      );
       const mobileSectionTitleHidden = await page.evaluate(() => {
         const el = document.querySelector<HTMLElement>('.sidebar-sections > .section[data-active="true"] > .section-title');
         return el ? getComputedStyle(el).display === 'none' : false;
@@ -1231,8 +1320,8 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
 
       await page.screenshot({ path: 'output/e2e-mobile-3d.png' });
 
-      // 2. Load relative public asset preset (Dayton) under /photobomb3d/ subpath
-      await page.getByLabel('Load sample').selectOption('dayton_dodge');
+      // 2. Load relative public asset preset under /photobomb3d/ subpath
+      await loadInternalPreset(page, 'dayton_dodge');
       bakeSeq = await waitNextBake(page, bakeSeq);
 
       // Switch to Map bottom tab & verify collapsible grabber handle
@@ -1262,7 +1351,47 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
         () => document.documentElement.scrollWidth <= window.innerWidth,
       );
       expect(sheetOverflow).toBe(true);
+      await expect(page.locator('.sheet-print-stage.is-single-side')).toBeVisible();
+      await expect(page.getByTestId('sheet-side-back')).toHaveCount(0);
+      const singleRowMetrics = await page.evaluate(() => {
+        const pill = document.querySelector<HTMLElement>('.sheet-floating-pill.is-single-side')!;
+        const summary = pill.querySelector<HTMLElement>('.sheet-pill-summary')!;
+        const controls = pill.querySelector<HTMLElement>('.sheet-pill-controls')!;
+        const sr = summary.getBoundingClientRect();
+        const cr = controls.getBoundingClientRect();
+        return {
+          pillHeight: pill.getBoundingClientRect().height,
+          summaryMidY: sr.top + sr.height / 2,
+          controlsMidY: cr.top + cr.height / 2,
+          controlsRight: cr.right,
+          viewportW: window.innerWidth,
+        };
+      });
+      expect(singleRowMetrics.pillHeight).toBeLessThan(58);
+      expect(Math.abs(singleRowMetrics.summaryMidY - singleRowMetrics.controlsMidY)).toBeLessThan(8);
+      expect(singleRowMetrics.controlsRight).toBeLessThanOrEqual(singleRowMetrics.viewportW);
       await page.screenshot({ path: 'output/e2e-mobile-2d.png' });
+
+      // 2b. Mobile Print tab: Guide Opacity dims/disables for None crease style and Advanced panel has safe-area padding.
+      await page.getByTestId('mobile-tab-print').click();
+      await page.waitForTimeout(140);
+      await page.getByTestId('btn-advanced-print').click();
+      await expect(page.getByTestId('advanced-print-panel')).toBeVisible();
+      const advancedMobile = await page.evaluate(() => {
+        const panel = document.querySelector<HTMLElement>('[data-testid="advanced-print-panel"]')!;
+        const opacityInput = panel.querySelector<HTMLInputElement>('input[aria-label="Guide Opacity"]');
+        const opacityRow = opacityInput?.previousElementSibling as HTMLElement | null;
+        return {
+          paddingBottom: parseFloat(getComputedStyle(panel).paddingBottom),
+          opacityDisabled: opacityInput?.disabled ?? false,
+          rowDimmed: opacityRow ? getComputedStyle(opacityRow).opacity : '1',
+        };
+      });
+      expect(advancedMobile.paddingBottom).toBeGreaterThanOrEqual(12);
+      expect(advancedMobile.opacityDisabled).toBe(true);
+      expect(Number(advancedMobile.rowDimmed)).toBeLessThan(0.6);
+      await page.getByTestId('btn-advanced-print').click();
+      await page.waitForTimeout(100);
 
       // 3. Mobile Minecraft modal: fixed 72dvh bottom sheet (no height jump while searching) + swipe-down/backdrop dismiss.
       await page.evaluate(() => {

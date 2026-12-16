@@ -10,15 +10,20 @@ import {
   GENERIC_TRANSLUCENT_BACKING_RGB,
   MINECRAFT_TO_PHOTOBOMB_FACE,
   PLAINS_BIOME_TINT,
+  SAMPLE_PRESET_GROUPS,
   SLIME_BACKING_RGB,
   compositeResolvedFaceTexture,
   formatMinecraftBlockName,
   generateClassicD6DieFaces,
+  generateMarioBrickBlockFaces,
   generateMarioQuestionBlockFaces,
   generateProceduralCraftingTableFaces,
   generateProceduralGrassCubeFaces,
+  getBuiltinPresetMeta,
   getMinecraftTexturePreviewUrl,
+  getTechnobladeSkinBytes,
   isCubicCatalogModel,
+  isCuratedSamplePreset,
   normalizeMinecraftTextureFrame,
   resolveModelTextures,
   resolveTextureVariable,
@@ -129,18 +134,68 @@ function makeSolidBuffer(
 }
 
 describe('Procedural Instant-Load Presets', () => {
-  it('orders the 4 instant presets first with expected pixel vs smooth sampling modes', () => {
-    expect(BUILTIN_PRESETS.slice(0, 4).map((p) => [p.id, p.label, p.samplingMode])).toEqual([
-      ['minecraft_crafting_table', 'Crafting Table', 'pixel'],
-      ['mario_question_block', 'Super Mario ? Block', 'pixel'],
-      ['minecraft_grass_block', 'Grass Block', 'pixel'],
-      ['classic_d6_die', 'Classic D6 Die', 'smooth'],
+  it('exposes exactly 10 curated presets across 3 groups and hides internal diagnostics presets', () => {
+    expect(SAMPLE_PRESET_GROUPS.map((g) => [g.id, g.label])).toEqual([
+      ['arcade', 'Arcade & Classic'],
+      ['minecraft', 'Minecraft'],
+      ['planets', 'Pocket Planets'],
     ]);
-    expect(BUILTIN_PRESETS[BUILTIN_PRESETS.length - 1]?.id).toBe('calibration');
-    expect(BUILTIN_PRESETS.map((p) => p.id)).toContain('dayton_dodge');
-    expect(BUILTIN_PRESETS.map((p) => p.id)).toContain('graticule_globe');
-    expect(BUILTIN_PRESETS.map((p) => p.id)).toContain('ref_luhman16b');
-    expect(BUILTIN_PRESETS.map((p) => p.id)).toContain('ref_minerboxes');
+    expect(BUILTIN_PRESETS.map((p) => [p.id, p.label, p.group, p.samplingMode])).toEqual([
+      ['mario_question_block', 'Super Mario ? Block', 'arcade', 'pixel'],
+      ['mario_brick_block', 'Super Mario Brick Block', 'arcade', 'pixel'],
+      ['classic_d6_die', 'Classic D6 Die', 'arcade', 'smooth'],
+      ['minecraft_crafting_table', 'Crafting Table', 'minecraft', 'pixel'],
+      ['minecraft_grass_block', 'Grass Block', 'minecraft', 'pixel'],
+      ['technoblade_head', "Technoblade's Head", 'minecraft', 'pixel'],
+      ['planet_earth', 'Earth', 'planets', 'smooth'],
+      ['planet_moon', 'Moon', 'planets', 'smooth'],
+      ['planet_mars', 'Mars', 'planets', 'smooth'],
+      ['planet_jupiter', 'Jupiter', 'planets', 'smooth'],
+    ]);
+    expect(BUILTIN_PRESETS.every((p) => isCuratedSamplePreset(p.id))).toBe(true);
+    for (const hidden of [
+      'dayton_dodge',
+      'graticule_globe',
+      'ref_luhman16b',
+      'ref_minerboxes',
+      'calibration',
+    ] as const) {
+      expect(BUILTIN_PRESETS.map((p) => p.id)).not.toContain(hidden);
+      expect(isCuratedSamplePreset(hidden)).toBe(false);
+      expect(getBuiltinPresetMeta(hidden).id).toBe(hidden);
+    }
+  });
+
+  it('generates a crisp 16x16 terracotta Super Mario Brick Block with dark mortar seams', () => {
+    const faces = generateMarioBrickBlockFaces(256);
+    for (const faceId of CUBE_FACE_IDS) {
+      expect(faces[faceId].width).toBe(256);
+      expect(faces[faceId].height).toBe(256);
+      assertUniform16x16Blocks(faces[faceId]);
+    }
+    let rSum = 0;
+    let bSum = 0;
+    let darkPixels = 0;
+    let total = 0;
+    for (let i = 0; i < faces.front.data.length; i += 4) {
+      const r = faces.front.data[i]!;
+      const g = faces.front.data[i + 1]!;
+      const b = faces.front.data[i + 2]!;
+      rSum += r;
+      bSum += b;
+      if (r + g + b < 180) darkPixels++;
+      total++;
+    }
+    expect(rSum / total).toBeGreaterThan(bSum / total + 30);
+    expect(darkPixels / total).toBeGreaterThan(0.03);
+  });
+
+  it('bundles a valid 64x64 Technoblade skin PNG inline for zero-network startup', () => {
+    const bytes = getTechnobladeSkinBytes();
+    expect(Array.from(bytes.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(view.getUint32(16)).toBe(64);
+    expect(view.getUint32(20)).toBe(64);
   });
 
   it('generates a crisp 16x16 pixel-art Super Mario ? Block with corner rivets and top/bottom plates', () => {
@@ -682,6 +737,9 @@ describe('Minecraft CDN Paths, Model Inheritance & Texture Compositing', () => {
     expect(isCubicCatalogModel('white_glazed_terracotta', { parent: 'minecraft:block/template_glazed_terracotta' })).toBe(true);
     expect(isCubicCatalogModel('enchanting_table', { parent: 'block/block', elements: [{ from: [0, 0, 0], to: [16, 12, 16] }] })).toBe(true);
 
+    expect(isCubicCatalogModel('glass', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('red_stained_glass', { parent: 'minecraft:block/cube_all' })).toBe(false);
+    expect(isCubicCatalogModel('white_stained_glass', { parent: 'minecraft:block/cube_all' })).toBe(false);
     expect(isCubicCatalogModel('beacon', { parent: 'minecraft:block/cube_all' })).toBe(false);
     expect(isCubicCatalogModel('spawner', { parent: 'minecraft:block/cube_all' })).toBe(false);
     expect(isCubicCatalogModel('mob_spawner', { parent: 'minecraft:block/cube_all' })).toBe(false);

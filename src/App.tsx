@@ -56,17 +56,20 @@ import {
 import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.ts';
 import {
   BUILTIN_PRESETS,
+  SAMPLE_PRESET_GROUPS,
   generateClassicD6DieFaces,
+  generateMarioBrickBlockFaces,
   generateMarioQuestionBlockFaces,
   generatePlanetFallbackPanorama,
   generateProceduralCraftingTableFaces,
   generateProceduralGrassCubeFaces,
   getBuiltinPresetMeta,
   getPlanetPresetMeta,
+  isCuratedSamplePreset,
   loadMinecraftBlockFaces,
   loadPlanetPanorama,
+  loadTechnobladeHeadFaces,
   parsePlanetPresetId,
-  PLANET_PRESETS,
   type MinecraftVersion,
   type PresetId,
 } from './presets/index.ts';
@@ -176,7 +179,7 @@ function buildDiffHeatmapFaces(
 export const App: React.FC = () => {
   // Texture input state
   const [inputTab, setInputTab] = useState<InputTab>('presets');
-  const [activePreset, setActivePreset] = useState<PresetId>('minecraft_crafting_table');
+  const [activePreset, setActivePreset] = useState<PresetId>('mario_question_block');
   const [blowholeFace, setBlowholeFace] = useState<CubeFaceId>(
     () => findOrientationForSlotTarget('front', 'right').blowholeFace,
   );
@@ -200,7 +203,7 @@ export const App: React.FC = () => {
 
   // 6 individual faces + per-face transforms
   const [rawFaces, setRawFaces] = useState<CubeTextureFaces>(() =>
-    generateProceduralCraftingTableFaces(256),
+    generateMarioQuestionBlockFaces(256),
   );
   const [faceTransforms, setFaceTransforms] = useState<Record<CubeFaceId, FaceTransformOptions>>({
     top: { ...DEFAULT_FACE_TRANSFORM },
@@ -534,6 +537,26 @@ export const App: React.FC = () => {
         setInputTab('presets');
         setDirectSheetOverride(null);
         setRawFaces(generateMarioQuestionBlockFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'mario_brick_block') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        setRawFaces(generateMarioBrickBlockFaces(256));
+        resetFaceTransforms();
+        applySeamlessFrontOrientation();
+      } else if (preset === 'technoblade_head') {
+        setActiveMinecraftBlock(null);
+        setSamplingModeOverride(null);
+        setActivePreset(preset);
+        setInputTab('presets');
+        setDirectSheetOverride(null);
+        const faces = await loadTechnobladeHeadFaces(256);
+        if (seq !== presetLoadSeqRef.current) return;
+        setRawFaces(faces);
         resetFaceTransforms();
         applySeamlessFrontOrientation();
       } else if (preset === 'minecraft_grass_block') {
@@ -1550,6 +1573,14 @@ export const App: React.FC = () => {
     'Step 6 of 6: Inflated cube',
   ];
   const activeFace: CubeFaceId = selectedTargetFace ?? 'front';
+  const sampleSelectValue =
+    inputTab === 'presets'
+      ? activeMinecraftBlock
+        ? '__minecraft__'
+        : isCuratedSamplePreset(activePreset)
+          ? activePreset
+          : ''
+      : '';
 
   return (
     <div className="app-shell">
@@ -1655,6 +1686,19 @@ export const App: React.FC = () => {
                     }}
                   >
                     Side-by-Side Map &amp; Diff
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ justifyContent: 'flex-start' }}
+                    onClick={() => {
+                      void selectPreset('calibration');
+                      setShowDiagnosticsPopover(false);
+                    }}
+                    data-testid="btn-load-calibration"
+                  >
+                    <Box size={13} />
+                    Load Calibration Cube
                   </button>
                   <button
                     type="button"
@@ -2017,7 +2061,9 @@ export const App: React.FC = () => {
             >
               <Upload size={17} />
               <div style={{ color: 'var(--text)', fontWeight: 600 }}>
-                Drop cube net, 360° map, or 6 images
+                {isTouchOrMobile
+                  ? 'Upload cube net, 360° map, or 6 images'
+                  : 'Drop cube net, 360° map, or 6 images'}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 {uploadedLabel
@@ -2046,13 +2092,7 @@ export const App: React.FC = () => {
               <select
                 aria-label="Load sample"
                 className="sample-select"
-                value={
-                  inputTab === 'presets'
-                    ? activeMinecraftBlock
-                      ? '__minecraft__'
-                      : activePreset
-                    : ''
-                }
+                value={sampleSelectValue}
                 onChange={(e) => {
                   const val = e.target.value;
                   if (val && val !== '__minecraft__') void selectPreset(val as PresetId);
@@ -2066,18 +2106,15 @@ export const App: React.FC = () => {
                       : `${activeMinecraftBlock.name} (${activeMinecraftBlock.version})`}
                   </option>
                 )}
-                {BUILTIN_PRESETS.filter((preset) => !parsePlanetPresetId(preset.id)).map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.label}
-                  </option>
+                {SAMPLE_PRESET_GROUPS.map((group) => (
+                  <optgroup key={group.id} label={group.label}>
+                    {BUILTIN_PRESETS.filter((preset) => preset.group === group.id).map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
-                <optgroup label="Pocket Planets">
-                  {PLANET_PRESETS.map((planet) => (
-                    <option key={planet.id} value={`planet_${planet.id}`}>
-                      {planet.label}
-                    </option>
-                  ))}
-                </optgroup>
               </select>
             </div>
 
@@ -2722,7 +2759,11 @@ export const App: React.FC = () => {
             </button>
 
             {showAdvancedPrint && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+              <div
+                className="advanced-print-panel"
+                data-testid="advanced-print-panel"
+                style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}
+              >
                 <div className="field-row">
                   <span className="field-label">Print DPI</span>
                   <select value={dpi} onChange={(e) => setDpi(Number(e.target.value) as 300 | 600)}>
@@ -2770,16 +2811,19 @@ export const App: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="field-row">
+                <div className={`field-row ${creaseStyle === 'none' ? 'is-disabled' : ''}`}>
                   <span className="field-label">Guide Opacity</span>
                   <span className="field-val">{Math.round(creaseOpacity * 100)}%</span>
                 </div>
                 <input
                   type="range"
+                  className={creaseStyle === 'none' ? 'is-disabled' : ''}
                   min={0.1}
                   max={1}
                   step={0.05}
                   value={creaseOpacity}
+                  disabled={creaseStyle === 'none'}
+                  aria-label="Guide Opacity"
                   onChange={(e) => setCreaseOpacity(Number(e.target.value))}
                 />
 
