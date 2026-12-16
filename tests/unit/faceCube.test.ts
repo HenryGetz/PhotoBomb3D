@@ -35,7 +35,7 @@ describe('Face Cube preset & AI prompt', () => {
       group: 'faces',
     });
     expect(BUILTIN_PRESETS.some((preset) => preset.id === 'face_cube_trump')).toBe(true);
-    const assetPath = path.resolve(process.cwd(), 'public/presets/face-cube-trump.jpg');
+    const assetPath = path.resolve(process.cwd(), 'public/presets/face-cube-trump.webp');
     expect(fs.existsSync(assetPath)).toBe(true);
     expect(fs.statSync(assetPath).size).toBeLessThan(800_000);
   });

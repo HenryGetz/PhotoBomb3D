@@ -15,6 +15,8 @@ interface CachedBakeMeta {
 }
 
 let cachePromise: Promise<Cache | null> | null = null;
+const memoryBakeCache = new Map<string, BakeResult>();
+const MAX_MEMORY_BAKE_ENTRIES = 4;
 
 function openPresetBakeCache(): Promise<Cache | null> {
   if (typeof caches === 'undefined') return Promise.resolve(null);
@@ -33,6 +35,13 @@ function cacheRequest(key: string): string {
  * from the Cache API. Returns null on miss, unsupported environment, or corrupt entry.
  */
 export async function readCachedPresetBake(key: string): Promise<BakeResult | null> {
+  const memoryHit = memoryBakeCache.get(key);
+  if (memoryHit) {
+    // Refresh LRU order
+    memoryBakeCache.delete(key);
+    memoryBakeCache.set(key, memoryHit);
+    return memoryHit;
+  }
   const cache = await openPresetBakeCache();
   if (!cache) return null;
 
@@ -67,7 +76,7 @@ export async function readCachedPresetBake(key: string): Promise<BakeResult | nu
     const maskOffset = sheetOffset + sheetLen;
     if (maskOffset + maskLen !== buffer.byteLength) return null;
 
-    return {
+    const result: BakeResult = {
       sheet: {
         width: meta.width,
         height: meta.height,
@@ -78,6 +87,12 @@ export async function readCachedPresetBake(key: string): Promise<BakeResult | nu
       bleedPx: meta.bleedPx,
       elapsedMs: meta.elapsedMs,
     };
+    memoryBakeCache.set(key, result);
+    if (memoryBakeCache.size > MAX_MEMORY_BAKE_ENTRIES) {
+      const oldest = memoryBakeCache.keys().next().value;
+      if (oldest !== undefined) memoryBakeCache.delete(oldest);
+    }
+    return result;
   } catch {
     return null;
   }
@@ -85,6 +100,11 @@ export async function readCachedPresetBake(key: string): Promise<BakeResult | nu
 
 /** Persists a preview BakeResult for instant repeat loads. Failures are non-fatal. */
 export async function writeCachedPresetBake(key: string, result: BakeResult): Promise<void> {
+  memoryBakeCache.set(key, result);
+  if (memoryBakeCache.size > MAX_MEMORY_BAKE_ENTRIES) {
+    const oldest = memoryBakeCache.keys().next().value;
+    if (oldest !== undefined) memoryBakeCache.delete(oldest);
+  }
   const cache = await openPresetBakeCache();
   if (!cache) return;
 

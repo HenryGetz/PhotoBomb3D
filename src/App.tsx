@@ -34,6 +34,7 @@ import {
 } from './origami/index.ts';
 import {
   bakeWaterbombSheet,
+  compileTargetSampler,
   cycleOrientationForSlotTarget,
   describePaperPlacement,
   evaluateRoundTripFaces,
@@ -42,7 +43,6 @@ import {
   generateCalibrationCubeFaces,
   generateGraticuleGlobePanorama,
   isAdjacentFace,
-  sampleTargetTextureAt3D,
   stepCubeOrientation,
   syncKeepFrontSeamFree,
   type BakeResult,
@@ -57,6 +57,7 @@ import {
 } from './baker/index.ts';
 import type { BakeWorkerRequest, BakeWorkerResponse } from './baker/bakeWorker.ts';
 import { readCachedPresetBake, writeCachedPresetBake } from './baker/presetBakeCache.ts';
+import { fetchCachedBinary } from './presets/assetCache.ts';
 import {
   BUILTIN_PRESETS,
   FACE_CUBE_PROMPT,
@@ -157,6 +158,95 @@ async function loadImageElementToRgba(url: string): Promise<RgbaBuffer> {
     canvas.width = 0;
     canvas.height = 0;
   }
+}
+
+const presetImageMemoryCache = new Map<string, Promise<RgbaBuffer>>();
+const presetCrossNetFacesCache = new Map<string, CubeTextureFaces>();
+let faceCubeTrumpFacesPromise: Promise<CubeTextureFaces> | null = null;
+let faceCubeWarmScheduled = false;
+
+/**
+ * Loads the six pre-sliced 512×512 face textures for the bundled Trump Face Cube.
+ * Avoids decoding the full 2048×1536 cross net and resampling it on interaction.
+ */
+function loadFaceCubeTrumpPresetFaces(): Promise<CubeTextureFaces> {
+  if (faceCubeTrumpFacesPromise) return faceCubeTrumpFacesPromise;
+  faceCubeTrumpFacesPromise = Promise.all(
+    CUBE_FACE_IDS.map(async (face) => {
+      const faceBuf = await loadPresetImageAsset(`presets/face-cube-trump-faces/${face}.webp`);
+      return [face, faceBuf] as const;
+    }),
+  )
+    .then((entries) => Object.fromEntries(entries) as CubeTextureFaces)
+    .catch((err: unknown) => {
+      faceCubeTrumpFacesPromise = null;
+      throw err;
+    });
+  return faceCubeTrumpFacesPromise;
+}
+
+function scheduleFaceCubeIdleWarm(): void {
+  if (faceCubeWarmScheduled || typeof window === 'undefined') return;
+  faceCubeWarmScheduled = true;
+  const warm = () => {
+    void loadFaceCubeTrumpPresetFaces().catch(() => undefined);
+  };
+  const w = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof w.requestIdleCallback === 'function') {
+    w.requestIdleCallback(warm, { timeout: 2500 });
+  } else {
+    window.setTimeout(warm, 900);
+  }
+}
+
+function extractCachedPresetCrossNetFaces(
+  assetPath: string,
+  buf: RgbaBuffer,
+): CubeTextureFaces {
+  const key = `${assetPath}|4x3|0.25`;
+  const cached = presetCrossNetFacesCache.get(key);
+  if (cached) return cached;
+  const faces = extractCrossNetFaces(buf, {
+    layout: '4x3',
+    insetPct: 0.25,
+    interpolation: 'bilinear',
+  });
+  presetCrossNetFacesCache.set(key, faces);
+  return faces;
+}
+
+function presetImageMime(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.png')) return 'image/png';
+  return 'image/jpeg';
+}
+
+/** Decodes bundled preset artwork once, persisting compressed bytes in the Cache API. */
+function loadPresetImageAsset(assetPath: string): Promise<RgbaBuffer> {
+  const url = resolveStaticAssetUrl(assetPath);
+  const cached = presetImageMemoryCache.get(url);
+  if (cached) return cached;
+  const promise = (async () => {
+    try {
+      const bytes = await fetchCachedBinary(url);
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: presetImageMime(assetPath) }));
+      try {
+        return await loadImageElementToRgba(blobUrl);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    } catch {
+      return loadImageElementToRgba(url);
+    }
+  })().catch((err: unknown) => {
+    presetImageMemoryCache.delete(url);
+    throw err;
+  });
+  presetImageMemoryCache.set(url, promise);
+  return promise;
 }
 
 async function fileToRgba(file: File): Promise<RgbaBuffer> {
@@ -475,38 +565,47 @@ export const App: React.FC = () => {
   }, []);
 
   // Load the startup Earth globe (the default sample) once, keeping the viewport flat
-  // and the studio spinner visible until the bundled 2:1 map is ready to bake.
+  // and the studio spinner visible until the bundled 2:1 map is ready and baked.
   useEffect(() => {
     if (inputTab !== 'presets' || activePreset !== 'planet_earth' || panoRaw !== null) return;
     let cancelled = false;
+    const loadSeq = ++presetLoadSeqRef.current;
     const planet = getPlanetPresetMeta('earth');
     setPanoRot(planet.defaultRotation);
     const token = beginAssetLoading(`Loading ${planet.label}...`);
+    const finish = () => {
+      if (!cancelled && loadSeq === presetLoadSeqRef.current) {
+        endAssetLoadingIfCurrent(token);
+      }
+    };
     void (async () => {
       await yieldForPaintFrame();
+      let buffer: RgbaBuffer | null = null;
       try {
-        const loaded = await loadPlanetPanorama(planet, (path) =>
-          loadImageElementToRgba(resolveStaticAssetUrl(path)),
-        );
-        if (cancelled) return;
-        endAssetLoadingIfCurrent(token);
-        setPanoRaw(loaded.buffer);
+        const loaded = await loadPlanetPanorama(planet, (path) => loadPresetImageAsset(path));
+        buffer = loaded.buffer;
       } catch {
-        if (cancelled) return;
-        endAssetLoadingIfCurrent(token);
-        setPanoRaw(generatePlanetFallbackPanorama(planet.id, 1024, 512));
+        buffer = generatePlanetFallbackPanorama(planet.id, 1024, 512);
       }
+      if (cancelled || loadSeq !== presetLoadSeqRef.current) return;
+      const bakeDone = waitForNextBakeComplete();
+      setPanoRaw(buffer);
+      await bakeDone;
+      finish();
+      scheduleFaceCubeIdleWarm();
     })();
     return () => {
       cancelled = true;
       endAssetLoadingIfCurrent(token);
     };
+    // Intentionally omits panoRaw: setting it must not cancel the initial load/bake.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activePreset,
     inputTab,
-    panoRaw,
     beginAssetLoading,
     endAssetLoadingIfCurrent,
+    waitForNextBakeComplete,
   ]);
 
   useEffect(() => {
@@ -570,8 +669,14 @@ export const App: React.FC = () => {
             offsetX: crossOffsetX,
             offsetY: crossOffsetY,
             scale: crossScale,
+            interpolation: 'bilinear',
           })
         : rawFaces;
+
+    // Fast path: untouched face framing needs no per-face resampling or 256px downscale.
+    if (areFaceTransformsDefault(faceTransforms)) {
+      return baseFaces;
+    }
 
     const transformed = {} as CubeTextureFaces;
     for (const f of CUBE_FACE_IDS) {
@@ -632,43 +737,46 @@ export const App: React.FC = () => {
     effectiveSamplingMode,
   ]);
 
-  // Deterministic cache key for repeat preview bakes of the default Earth globe and
-  // Super Mario ? Block. Only matches untouched preset inputs at identical bake settings.
+  // Deterministic cache key for repeat preview bakes of curated presets.
+  // Only matches untouched preset inputs at identical bake settings.
   const presetBakeCacheKey = useMemo<string | null>(() => {
     if (
       inputTab !== 'presets' ||
       activeMinecraftBlock !== null ||
-      directSheetOverride !== null
+      directSheetOverride !== null ||
+      !activeSource
     ) {
       return null;
     }
-    const isDefaultMario =
-      activePreset === 'mario_question_block' &&
-      activeSource?.mode === 'cube' &&
-      rawFaces === generateMarioQuestionBlockFaces(256) &&
-      areFaceTransformsDefault(faceTransforms);
-    const earthRotation = getPlanetPresetMeta('earth').defaultRotation;
-    const isDefaultEarth =
-      activePreset === 'planet_earth' &&
-      activeSource?.mode === 'equirectangular' &&
-      panoRot.yawDeg === earthRotation.yawDeg &&
-      panoRot.pitchDeg === earthRotation.pitchDeg &&
-      panoRot.rollDeg === earthRotation.rollDeg;
-    if (!isDefaultMario && !isDefaultEarth) return null;
+    const meta = getBuiltinPresetMeta(activePreset);
+    if (meta.kind === 'equirectangular') {
+      if (activePreset === 'graticule_globe') return null;
+      const planetId = parsePlanetPresetId(activePreset);
+      if (!planetId) return null;
+      const defaultRotation = getPlanetPresetMeta(planetId).defaultRotation;
+      if (
+        panoRot.yawDeg !== defaultRotation.yawDeg ||
+        panoRot.pitchDeg !== defaultRotation.pitchDeg ||
+        panoRot.rollDeg !== defaultRotation.rollDeg
+      ) {
+        return null;
+      }
+    } else if (!areFaceTransformsDefault(faceTransforms)) {
+      return null;
+    }
 
     return [
-      'v=2',
-      `preset=${isDefaultMario ? 'mario_question_block' : 'planet_earth'}`,
+      'v=4',
+      `preset=${activePreset}`,
       `res=${previewBakeResolution}`,
       `sheet=${printLayout.sheetMm.toFixed(4)}`,
       `bleed=${bleedMm}`,
       `ss=${previewSupersample}`,
       `bh=${blowholeFace}`,
       `roll=${poleRollDeg}`,
-      ...(isDefaultEarth
-        ? [`pano=${panoRot.yawDeg},${panoRot.pitchDeg},${panoRot.rollDeg}`]
-        : []),
+      `pano=${panoRot.yawDeg},${panoRot.pitchDeg},${panoRot.rollDeg}`,
       `sample=${effectiveSamplingMode}`,
+      'fast=1',
     ].join('&');
   }, [
     inputTab,
@@ -676,7 +784,6 @@ export const App: React.FC = () => {
     activeMinecraftBlock,
     directSheetOverride,
     activeSource,
-    rawFaces,
     faceTransforms,
     previewBakeResolution,
     printLayout.sheetMm,
@@ -765,21 +872,25 @@ export const App: React.FC = () => {
         resetFaceTransforms();
         applySeamlessFrontOrientation();
       } else if (preset === 'technoblade_head') {
-        setActiveMinecraftBlock(null);
-        setSamplingModeOverride(null);
-        setActivePreset(preset);
-        setInputTab('presets');
-        setDirectSheetOverride(null);
         const token = beginAssetLoading("Loading Technoblade's Head...");
         await yieldForPaintFrame();
-        const faces = await loadTechnobladeHeadFaces(256);
-        if (seq !== presetLoadSeqRef.current) return;
-        const bakeDone = waitForNextBakeComplete();
-        setRawFaces(faces);
-        resetFaceTransforms();
-        applySeamlessFrontOrientation();
-        await bakeDone;
-        if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        try {
+          const faces = await loadTechnobladeHeadFaces(256);
+          if (seq !== presetLoadSeqRef.current) return;
+          const bakeDone = waitForNextBakeComplete();
+          setActiveMinecraftBlock(null);
+          setSamplingModeOverride(null);
+          setActivePreset(preset);
+          setInputTab('presets');
+          setDirectSheetOverride(null);
+          setRawFaces(faces);
+          resetFaceTransforms();
+          applySeamlessFrontOrientation();
+          await bakeDone;
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        } catch {
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        }
       } else if (preset === 'minecraft_grass_block') {
         setActiveMinecraftBlock(null);
         setSamplingModeOverride(null);
@@ -817,37 +928,50 @@ export const App: React.FC = () => {
         setPanoRaw(generateGraticuleGlobePanorama(1024, 512));
         setPanoRot({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
       } else if (preset === 'face_cube_trump') {
-        const buf = await loadImageElementToRgba(
-          resolveStaticAssetUrl('presets/face-cube-trump.jpg'),
-        );
-        if (seq !== presetLoadSeqRef.current) return;
-        setActiveMinecraftBlock(null);
-        setSamplingModeOverride(null);
-        setActivePreset(preset);
-        setInputTab('presets');
-        setDirectSheetOverride(null);
-        setCrossNetRaw(buf);
-        setRawFaces(extractCrossNetFaces(buf, { layout: '4x3', insetPct: 0.25 }));
-        resetFaceTransforms();
-        applySeamlessFrontOrientation();
+        const token = beginAssetLoading('Loading Face Cube...');
+        await yieldForPaintFrame();
+        try {
+          const faces = await loadFaceCubeTrumpPresetFaces();
+          if (seq !== presetLoadSeqRef.current) return;
+          const bakeDone = waitForNextBakeComplete();
+          setActiveMinecraftBlock(null);
+          setSamplingModeOverride(null);
+          setActivePreset(preset);
+          setInputTab('presets');
+          setDirectSheetOverride(null);
+          setCrossNetRaw(null);
+          setRawFaces(faces);
+          resetFaceTransforms();
+          applySeamlessFrontOrientation();
+          await bakeDone;
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        } catch {
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        }
       } else if (preset === 'dayton_dodge') {
-        const buf = await loadImageElementToRgba(
-          resolveStaticAssetUrl('presets/dayton-dodge-cube.jpg'),
-        );
-        if (seq !== presetLoadSeqRef.current) return;
-        setActiveMinecraftBlock(null);
-        setSamplingModeOverride(null);
-        setActivePreset(preset);
-        setInputTab('presets');
-        setDirectSheetOverride(null);
-        setCrossNetRaw(buf);
-        setRawFaces(extractCrossNetFaces(buf, { layout: '4x3', insetPct: 0.25 }));
-        resetFaceTransforms();
-        applySeamlessFrontOrientation();
+        const token = beginAssetLoading('Loading Dayton Cube...');
+        await yieldForPaintFrame();
+        try {
+          const buf = await loadPresetImageAsset('presets/dayton-dodge-cube.webp');
+          if (seq !== presetLoadSeqRef.current) return;
+          const faces = extractCachedPresetCrossNetFaces('presets/dayton-dodge-cube.webp', buf);
+          const bakeDone = waitForNextBakeComplete();
+          setActiveMinecraftBlock(null);
+          setSamplingModeOverride(null);
+          setActivePreset(preset);
+          setInputTab('presets');
+          setDirectSheetOverride(null);
+          setCrossNetRaw(buf);
+          setRawFaces(faces);
+          resetFaceTransforms();
+          applySeamlessFrontOrientation();
+          await bakeDone;
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        } catch {
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+        }
       } else if (preset === 'ref_luhman16b') {
-        const sheet = await loadImageElementToRgba(
-          resolveStaticAssetUrl('references/luhman16b_1024.png'),
-        );
+        const sheet = await loadPresetImageAsset('references/luhman16b_1024.png');
         if (seq !== presetLoadSeqRef.current) return;
         setActiveMinecraftBlock(null);
         setSamplingModeOverride(null);
@@ -855,9 +979,7 @@ export const App: React.FC = () => {
         setInputTab('presets');
         setDirectSheetOverride(sheet);
       } else if (preset === 'ref_minerboxes') {
-        const sheet = await loadImageElementToRgba(
-          resolveStaticAssetUrl('references/minerboxes_1024.png'),
-        );
+        const sheet = await loadPresetImageAsset('references/minerboxes_1024.png');
         if (seq !== presetLoadSeqRef.current) return;
         setActiveMinecraftBlock(null);
         setSamplingModeOverride(null);
@@ -868,24 +990,25 @@ export const App: React.FC = () => {
         const planetId = parsePlanetPresetId(preset);
         if (planetId) {
           const planet = getPlanetPresetMeta(planetId);
-          setActiveMinecraftBlock(null);
-          setSamplingModeOverride(null);
-          setActivePreset(preset);
-          setInputTab('presets');
-          setDirectSheetOverride(null);
-          setPanoRot(planet.defaultRotation);
           const token = beginAssetLoading(`Loading ${planet.label}...`);
-          // Instant deterministic procedural globe while the bundled 2:1 map decodes.
-          setPanoRaw(generatePlanetFallbackPanorama(planetId, 1024, 512));
           await yieldForPaintFrame();
-          const loaded = await loadPlanetPanorama(planet, (path) =>
-            loadImageElementToRgba(resolveStaticAssetUrl(path)),
-          );
-          if (seq !== presetLoadSeqRef.current) return;
-          const bakeDone = waitForNextBakeComplete();
-          setPanoRaw(loaded.buffer);
-          await bakeDone;
-          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+          try {
+            const loaded = await loadPlanetPanorama(planet, (path) =>
+              loadPresetImageAsset(path),
+            );
+            if (seq !== presetLoadSeqRef.current) return;
+            const bakeDone = waitForNextBakeComplete();
+            setActiveMinecraftBlock(null);
+            setSamplingModeOverride(null);
+            setActivePreset(preset);
+            setInputTab('presets');
+            setDirectSheetOverride(null);
+            setPanoRot(planet.defaultRotation);
+            setPanoRaw(loaded.buffer);
+            await bakeDone;
+          } finally {
+            if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
+          }
         }
       }
     },
@@ -1047,8 +1170,12 @@ export const App: React.FC = () => {
       scheduleIntroFold();
 
       // Compute expected 6 cube faces + forward-folded verification metrics
+      // fastSampling matches the preview preview/bake pipeline (bilinear smooth, nearest pixel)
+      // so main-thread telemetry uses the same scalar sampler with zero per-pixel allocations.
       const simFolded = renderForwardCubeFaces(res.sheet, 128);
       const expectedFaces = {} as CubeTextureFaces;
+      const expectedSampler = compileTargetSampler(activeSource, { interpolation: 'fast' });
+      const sampleOut = new Float64Array(4);
       for (const face of CUBE_FACE_IDS) {
         const data = new Uint8ClampedArray(128 * 128 * 4);
         for (let r = 0; r < 128; r++) {
@@ -1056,12 +1183,12 @@ export const App: React.FC = () => {
           for (let c = 0; c < 128; c++) {
             const fu = (c + 0.5) / 128;
             const p = cubeFaceUVTo3DPoint(face, fu, fv);
-            const [cr, cg, cb, ca] = sampleTargetTextureAt3D(p, activeSource);
+            expectedSampler.sampleInto(p.x, p.y, p.z, sampleOut, null);
             const idx = (r * 128 + c) * 4;
-            data[idx] = cr;
-            data[idx + 1] = cg;
-            data[idx + 2] = cb;
-            data[idx + 3] = ca;
+            data[idx] = Math.round(sampleOut[0]!);
+            data[idx + 1] = Math.round(sampleOut[1]!);
+            data[idx + 2] = Math.round(sampleOut[2]!);
+            data[idx + 3] = Math.round(sampleOut[3]!);
           }
         }
         expectedFaces[face] = { width: 128, height: 128, data };
@@ -1076,6 +1203,7 @@ export const App: React.FC = () => {
           poleRollDeg: 0,
           samplingMode: activeSource.samplingMode,
         };
+        const nativeSampler = compileTargetSampler(nativeSource, { interpolation: 'fast' });
         for (const face of CUBE_FACE_IDS) {
           const data = new Uint8ClampedArray(128 * 128 * 4);
           for (let r = 0; r < 128; r++) {
@@ -1083,12 +1211,12 @@ export const App: React.FC = () => {
             for (let c = 0; c < 128; c++) {
               const fu = (c + 0.5) / 128;
               const p = cubeFaceUVTo3DPoint(face, fu, fv);
-              const [cr, cg, cb, ca] = sampleTargetTextureAt3D(p, nativeSource);
+              nativeSampler.sampleInto(p.x, p.y, p.z, sampleOut, face);
               const idx = (r * 128 + c) * 4;
-              data[idx] = cr;
-              data[idx + 1] = cg;
-              data[idx + 2] = cb;
-              data[idx + 3] = ca;
+              data[idx] = Math.round(sampleOut[0]!);
+              data[idx + 1] = Math.round(sampleOut[1]!);
+              data[idx + 2] = Math.round(sampleOut[2]!);
+              data[idx + 3] = Math.round(sampleOut[3]!);
             }
           }
           nativeFaces[face] = { width: 128, height: 128, data };
@@ -1138,6 +1266,7 @@ export const App: React.FC = () => {
             sheetSizeMm: printLayout.sheetMm,
             bleedMm,
             supersample: previewSupersample,
+            fastSampling: true,
           },
         };
         w.postMessage(req);
@@ -1147,6 +1276,7 @@ export const App: React.FC = () => {
           sheetSizeMm: printLayout.sheetMm,
           bleedMm,
           supersample: previewSupersample,
+          fastSampling: true,
         });
         if (presetBakeCacheKey) {
           void writeCachedPresetBake(presetBakeCacheKey, res);
@@ -1641,7 +1771,16 @@ export const App: React.FC = () => {
   ]);
 
   const bakeInBackgroundWorker = useCallback(
-    (source: TargetTextureSource, options: { resolution: number; sheetSizeMm: number; bleedMm: number; supersample: 1 | 2 }) =>
+    (
+      source: TargetTextureSource,
+      options: {
+        resolution: number;
+        sheetSizeMm: number;
+        bleedMm: number;
+        supersample: 1 | 2;
+        fastSampling?: boolean;
+      },
+    ) =>
       new Promise<BakeResult>((resolve, reject) => {
         if (typeof Worker === 'undefined') {
           resolve(bakeWaterbombSheet(source, options));
@@ -3695,7 +3834,7 @@ export const App: React.FC = () => {
                       </strong>
                     </span>
                   </>
-                ) : guidedMapStep === null && (foldT < 4.95 || isPlaying) ? (
+                ) : guidedMapStep === null && !isMobileViewport && (foldT < 4.95 || isPlaying) ? (
                   <span
                     className="viewport-chip"
                     data-testid="fold-caption"

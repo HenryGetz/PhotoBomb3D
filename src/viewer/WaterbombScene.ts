@@ -216,7 +216,16 @@ export class WaterbombViewerController {
   private sheetTex: THREE.DataTexture | null = null;
   private keyLight: THREE.DirectionalLight | null = null;
   private rafId = 0;
-  private needsRender = true;
+  private needsRenderFlag = true;
+  private disposed = false;
+  private get needsRender(): boolean {
+    return this.needsRenderFlag;
+  }
+  private set needsRender(v: boolean) {
+    if (this.needsRenderFlag === v) return;
+    this.needsRenderFlag = v;
+    if (v) this.scheduleFrame();
+  }
   private stageCameraLocked = false;
   private stageCameraActive = false;
   private currentOptions: SceneOptions = {
@@ -239,7 +248,7 @@ export class WaterbombViewerController {
   constructor(container: HTMLElement, callbacks: SceneInteractionCallbacks = {}) {
     this.container = container;
     this.callbacks = callbacks;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -594,7 +603,9 @@ export class WaterbombViewerController {
     dom.addEventListener('pointerdown', this.handlePointerDown);
     dom.addEventListener('pointermove', this.handlePointerMove);
     dom.addEventListener('pointerup', this.handlePointerUp);
+    dom.addEventListener('pointercancel', this.handlePointerCancel);
     dom.addEventListener('pointerleave', this.handlePointerLeave);
+    dom.addEventListener('contextmenu', this.handleContextMenu);
 
     this.resize();
     this.updateSceneOptions(this.currentOptions);
@@ -1214,6 +1225,16 @@ export class WaterbombViewerController {
     }
   };
 
+  private readonly handlePointerCancel = (): void => {
+    this.isPointerDown = false;
+    this.pointerDownPos = null;
+  };
+
+  private readonly handleContextMenu = (e: Event): void => {
+    // Suppress iOS/Android long-press context menus & callouts over the 3D cube.
+    e.preventDefault();
+  };
+
   private readonly handlePointerLeave = (): void => {
     this.isPointerDown = false;
     this.pointerDownPos = null;
@@ -1429,25 +1450,41 @@ export class WaterbombViewerController {
     return out;
   }
 
+  private scheduleFrame(): void {
+    if (this.disposed || this.rafId !== 0) return;
+    this.rafId = requestAnimationFrame(this.tick);
+  }
+
+  private readonly tick = (): void => {
+    this.rafId = 0;
+    if (this.disposed) return;
+    const mainDirty = this.controlsMain.enabled && this.controlsMain.update();
+    const refDirty = this.controlsRef.enabled && this.controlsRef.update();
+    if (mainDirty || refDirty || this.needsRenderFlag) {
+      this.renderCurrentFrame();
+    }
+    // OrbitControls damping settles over ~30 frames; keep ticking only while it moves
+    // or a render is still pending. Idle WebGL pages otherwise sleep with 0 rAF cost.
+    if (mainDirty || refDirty || this.needsRenderFlag) {
+      this.scheduleFrame();
+    }
+  };
+
   private startLoop(): void {
-    const tick = () => {
-      this.rafId = requestAnimationFrame(tick);
-      const mainDirty = this.controlsMain.enabled && this.controlsMain.update();
-      const refDirty = this.controlsRef.enabled && this.controlsRef.update();
-      if (mainDirty || refDirty || this.needsRender) {
-        this.renderCurrentFrame();
-      }
-    };
-    this.rafId = requestAnimationFrame(tick);
+    this.scheduleFrame();
   }
 
   public dispose(): void {
+    this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.handlePointerDown);
     dom.removeEventListener('pointermove', this.handlePointerMove);
     dom.removeEventListener('pointerup', this.handlePointerUp);
+    dom.removeEventListener('pointercancel', this.handlePointerCancel);
     dom.removeEventListener('pointerleave', this.handlePointerLeave);
+    dom.removeEventListener('contextmenu', this.handleContextMenu);
     this.controlsMain.dispose();
     this.controlsRef.dispose();
     this.frontGeo.dispose();

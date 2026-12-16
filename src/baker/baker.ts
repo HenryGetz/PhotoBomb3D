@@ -2,12 +2,15 @@ import {
   CUBE_FACE_FRAMES,
   INFLATED_FACET_TABLE,
   auditExteriorVisibility,
-  pointInTriangle2D,
   type ExposureAuditReport,
   type InflatedFacetRecord,
   type RgbaBuffer,
 } from '../origami/index.ts';
-import { sampleTargetTextureAt3D, type TargetTextureSource } from './samplers.ts';
+import {
+  compileTargetSampler,
+  type CompiledTargetSampler,
+  type TargetTextureSource,
+} from './samplers.ts';
 
 export interface BakeOptions {
   /** Output square side length in pixels (e.g. 1024, 2048, 2400, 4096) */
@@ -22,6 +25,8 @@ export interface BakeOptions {
   readonly backgroundColor?: readonly [number, number, number, number];
   /** Also bake exact texture onto pocket underlay facets (like Miner Boxes / Luhman 16B bleed) */
   readonly bakePocketUnderlays?: boolean;
+  /** Use scalar bilinear for smooth targets (fast previews); pixel mode stays nearest. */
+  readonly fastSampling?: boolean;
 }
 
 export interface BakeResult {
@@ -62,12 +67,18 @@ export function bakeWaterbombSheet(
 
   const visibleMask = new Uint8Array(size * size);
   const underlayMask = new Uint8Array(size * size);
+  const compiled: CompiledTargetSampler = compileTargetSampler(source, {
+    interpolation: options.fastSampling ? 'fast' : 'default',
+  });
+  const sampleOut = new Float64Array(4);
 
   const bakeFacetList = (records: readonly InflatedFacetRecord[], isPrimaryVisible: boolean) => {
     for (const rec of records) {
       const { facet, p3 } = rec;
       const [uv0, uv1, uv2] = facet.uvs;
       const faceNormal = CUBE_FACE_FRAMES[facet.cubeFaceT5].normal;
+      const targetFace =
+        source.mode === 'cube' ? compiled.resolveFaceForNormal(faceNormal) : null;
 
       // Bounding box in top-down pixel coordinates (row = (1 - v) * size)
       const minU = Math.min(uv0.x, uv1.x, uv2.x);
@@ -80,7 +91,20 @@ export function bakeWaterbombSheet(
       const rowStart = Math.max(0, Math.floor((1 - maxV) * size) - 1);
       const rowEnd = Math.min(size - 1, Math.ceil((1 - minV) * size) + 1);
 
+      // Barycentric basis for p = uv0 + w1*(uv1-uv0) + w2*(uv2-uv0)
+      const e0x = uv1.x - uv0.x;
+      const e0y = uv1.y - uv0.y;
+      const e1x = uv2.x - uv0.x;
+      const e1y = uv2.y - uv0.y;
+      const denom = e0x * e1y - e0y * e1x;
+      if (Math.abs(denom) < 1e-16) continue;
+      const invDenom = 1 / denom;
       const invSS = 1 / supersample;
+      const invSize = 1 / size;
+      const eps = -1e-6;
+      const p0 = p3[0];
+      const p1 = p3[1];
+      const p2 = p3[2];
 
       for (let row = rowStart; row <= rowEnd; row++) {
         for (let col = colStart; col <= colEnd; col++) {
@@ -94,22 +118,27 @@ export function bakeWaterbombSheet(
           let hits = 0;
 
           for (let sy = 0; sy < supersample; sy++) {
-            const v = 1 - (row + (sy + 0.5) * invSS) / size;
+            const v = 1 - (row + (sy + 0.5) * invSS) * invSize;
+            const py = v - uv0.y;
             for (let sx = 0; sx < supersample; sx++) {
-              const u = (col + (sx + 0.5) * invSS) / size;
-              const hit = pointInTriangle2D(u, v, uv0, uv1, uv2, 1e-6);
-              if (!hit.inside) continue;
+              const u = (col + (sx + 0.5) * invSS) * invSize;
+              const px = u - uv0.x;
+              const w1 = (px * e1y - py * e1x) * invDenom;
+              const w2 = (e0x * py - e0y * px) * invDenom;
+              const w0 = 1 - w1 - w2;
+              if (w0 < eps || w1 < eps || w2 < eps) continue;
 
-              const pWorld = {
-                x: hit.w0 * p3[0].x + hit.w1 * p3[1].x + hit.w2 * p3[2].x,
-                y: hit.w0 * p3[0].y + hit.w1 * p3[1].y + hit.w2 * p3[2].y,
-                z: hit.w0 * p3[0].z + hit.w1 * p3[1].z + hit.w2 * p3[2].z,
-              };
-              const [r, g, b, a] = sampleTargetTextureAt3D(pWorld, source, faceNormal);
-              rAcc += r;
-              gAcc += g;
-              bAcc += b;
-              aAcc += a;
+              compiled.sampleInto(
+                w0 * p0.x + w1 * p1.x + w2 * p2.x,
+                w0 * p0.y + w1 * p1.y + w2 * p2.y,
+                w0 * p0.z + w1 * p1.z + w2 * p2.z,
+                sampleOut,
+                targetFace,
+              );
+              rAcc += sampleOut[0]!;
+              gAcc += sampleOut[1]!;
+              bAcc += sampleOut[2]!;
+              aAcc += sampleOut[3]!;
               hits++;
             }
           }

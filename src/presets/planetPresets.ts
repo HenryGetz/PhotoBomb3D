@@ -22,7 +22,7 @@ export const PLANET_PRESETS: readonly PlanetPresetMeta[] = [
     id: 'earth',
     label: 'Earth',
     shortDesc: 'Blue Marble continents & oceans (2:1 equirectangular)',
-    assetPath: 'planets/earth.jpg',
+    assetPath: 'planets/earth.webp',
     // Equirect u = 0.5 (Africa/Europe) lands on +X when yaw = -90°.
     defaultRotation: { yawDeg: -90, pitchDeg: 0, rollDeg: 0 },
     credit: 'Solar System Scope — CC BY 4.0',
@@ -31,7 +31,7 @@ export const PLANET_PRESETS: readonly PlanetPresetMeta[] = [
     id: 'moon',
     label: 'Moon',
     shortDesc: 'Lunar maria & highlands (2:1 equirectangular)',
-    assetPath: 'planets/moon.jpg',
+    assetPath: 'planets/moon.webp',
     // Near-side maria (u = 0.5) centered on the seam-free +X wall.
     defaultRotation: { yawDeg: -90, pitchDeg: 0, rollDeg: 0 },
     credit: 'Solar System Scope — CC BY 4.0',
@@ -40,7 +40,7 @@ export const PLANET_PRESETS: readonly PlanetPresetMeta[] = [
     id: 'mars',
     label: 'Mars',
     shortDesc: 'Rust-red Tharsis & canyon terrain (2:1 equirectangular)',
-    assetPath: 'planets/mars.jpg',
+    assetPath: 'planets/mars.webp',
     // Valles Marineris / Tharsis near map center (u = 0.5) on the seam-free +X wall.
     defaultRotation: { yawDeg: -90, pitchDeg: 0, rollDeg: 0 },
     credit: 'Solar System Scope — CC BY 4.0',
@@ -49,7 +49,7 @@ export const PLANET_PRESETS: readonly PlanetPresetMeta[] = [
     id: 'jupiter',
     label: 'Jupiter',
     shortDesc: 'Banded gas giant with Great Red Spot front',
-    assetPath: 'planets/jupiter.jpg',
+    assetPath: 'planets/jupiter.webp',
     // Great Red Spot sits near u ≈ 0.375 in the source map; yaw = -135° centers it on +X.
     defaultRotation: { yawDeg: -135, pitchDeg: 0, rollDeg: 0 },
     credit: 'Solar System Scope — CC BY 4.0',

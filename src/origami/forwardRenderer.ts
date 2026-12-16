@@ -1,4 +1,4 @@
-import { cross3, dot3, normalize3, pointInTriangle2D, sub3 } from './math.ts';
+import { cross3, dot3, normalize3, sub3 } from './math.ts';
 import {
   CUBE_FACE_FRAMES,
   CUBE_FACE_IDS,
@@ -100,19 +100,27 @@ export function renderForwardCubeFaces(
         let w2 = 0;
 
         for (const rec of candidates) {
-          const hitTest = pointInTriangle2D(
-            fu,
-            fv,
-            rec.faceUVs[0],
-            rec.faceUVs[1],
-            rec.faceUVs[2],
-            1e-5,
-          );
-          if (hitTest.inside) {
+          const a = rec.faceUVs[0];
+          const b = rec.faceUVs[1];
+          const c = rec.faceUVs[2];
+          const e0x = b.x - a.x;
+          const e0y = b.y - a.y;
+          const e1x = c.x - a.x;
+          const e1y = c.y - a.y;
+          const denom = e0x * e1y - e0y * e1x;
+          if (Math.abs(denom) < 1e-16) continue;
+          const px = fu - a.x;
+          const py = fv - a.y;
+          const inv = 1 / denom;
+          // w1 weights b (e0 = b - a), w2 weights c (e1 = c - a).
+          const tw1 = (px * e1y - py * e1x) * inv;
+          const tw2 = (e0x * py - e0y * px) * inv;
+          const tw0 = 1 - tw1 - tw2;
+          if (tw0 >= -1e-5 && tw1 >= -1e-5 && tw2 >= -1e-5) {
             hit = rec;
-            w0 = hitTest.w0;
-            w1 = hitTest.w1;
-            w2 = hitTest.w2;
+            w0 = tw0;
+            w1 = tw1;
+            w2 = tw2;
             break;
           }
         }
@@ -135,11 +143,37 @@ export function renderForwardCubeFaces(
           const uvs = hit.facet.uvs;
           const su = w0 * uvs[0].x + w1 * uvs[1].x + w2 * uvs[2].x;
           const sv = w0 * uvs[0].y + w1 * uvs[1].y + w2 * uvs[2].y;
-          const [r, g, b, a] = sampleRgbaBilinear(flatSheet, su, sv);
-          out[idx] = r;
-          out[idx + 1] = g;
-          out[idx + 2] = b;
-          out[idx + 3] = a;
+          const w = flatSheet.width;
+          const h = flatSheet.height;
+          const d = flatSheet.data;
+          const fx = Math.max(0, Math.min(1, su)) * w - 0.5;
+          const fy = Math.max(0, Math.min(1, 1 - sv)) * h - 0.5;
+          const x0 = Math.max(0, Math.min(w - 1, Math.floor(fx)));
+          const y0 = Math.max(0, Math.min(h - 1, Math.floor(fy)));
+          const x1 = Math.max(0, Math.min(w - 1, x0 + 1));
+          const y1 = Math.max(0, Math.min(h - 1, y0 + 1));
+          const tx = Math.max(0, Math.min(1, fx - x0));
+          const ty = Math.max(0, Math.min(1, fy - y0));
+          const bi00 = (y0 * w + x0) * 4;
+          const bi10 = (y0 * w + x1) * 4;
+          const bi01 = (y1 * w + x0) * 4;
+          const bi11 = (y1 * w + x1) * 4;
+          const c00 = (1 - tx) * (1 - ty);
+          const c10 = tx * (1 - ty);
+          const c01 = (1 - tx) * ty;
+          const c11 = tx * ty;
+          out[idx] = Math.round(
+            d[bi00]! * c00 + d[bi10]! * c10 + d[bi01]! * c01 + d[bi11]! * c11,
+          );
+          out[idx + 1] = Math.round(
+            d[bi00 + 1]! * c00 + d[bi10 + 1]! * c10 + d[bi01 + 1]! * c01 + d[bi11 + 1]! * c11,
+          );
+          out[idx + 2] = Math.round(
+            d[bi00 + 2]! * c00 + d[bi10 + 2]! * c10 + d[bi01 + 2]! * c01 + d[bi11 + 2]! * c11,
+          );
+          out[idx + 3] = Math.round(
+            d[bi00 + 3]! * c00 + d[bi10 + 3]! * c10 + d[bi01 + 3]! * c01 + d[bi11 + 3]! * c11,
+          );
         }
       }
     }

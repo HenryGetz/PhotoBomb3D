@@ -982,13 +982,9 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       () => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().bakeCount,
     );
 
-    // 1d. Trump Face Cube (bundled 4:3 cross-net photo, seam-free front, local prompt copy).
+    // 1d. Trump Face Cube (bundled pre-sliced face photo, seam-free front, local prompt copy).
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
-    const faceCubeResponse = page.waitForResponse(
-      (res) => res.url().includes('/presets/face-cube-trump.jpg') && res.status() === 200,
-    );
     await page.getByLabel('Load sample').selectOption('face_cube_trump');
-    await faceCubeResponse;
     bakeSeq = await waitNextBake(page, bakeSeq);
     await page.waitForTimeout(180);
     st = await page.evaluate(() => (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState());
@@ -1268,7 +1264,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     for (const planet of planetCases) {
       if (planet.id === 'earth') continue;
       const assetResponse = page.waitForResponse(
-        (res) => res.url().includes(`/planets/${planet.id}.jpg`) && res.status() === 200,
+        (res) => res.url().includes(`/planets/${planet.id}.webp`) && res.status() === 200,
         { timeout: 20000 },
       );
       await page.getByLabel('Load sample').selectOption(`planet_${planet.id}`);
@@ -1362,6 +1358,7 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       '.js': 'application/javascript; charset=utf-8',
       '.css': 'text/css; charset=utf-8',
       '.jpg': 'image/jpeg',
+      '.webp': 'image/webp',
       '.jpeg': 'image/jpeg',
       '.png': 'image/png',
       '.svg': 'image/svg+xml',

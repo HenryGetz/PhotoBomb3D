@@ -92,6 +92,180 @@ export function sampleRgbaNearest(
 }
 
 /**
+ * Fast bilinear sampler writing directly into `out` (zero allocations).
+ * Used by cross-net slicing, preview bakes, and compiled target samplers.
+ */
+export function sampleRgbaBilinearInto(
+  buf: RgbaBuffer,
+  u: number,
+  v: number,
+  wrapU: boolean,
+  out: Float64Array | number[],
+): void {
+  const w = buf.width;
+  const h = buf.height;
+  const data = buf.data;
+  const uClamped = wrapU ? ((u % 1) + 1) % 1 : Math.max(0, Math.min(1, u));
+  const vClamped = Math.max(0, Math.min(1, v));
+  const gx = uClamped * w - 0.5;
+  const gy = (1 - vClamped) * h - 0.5;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  const fx = gx - ix;
+  const fy = gy - iy;
+
+  let ix0: number;
+  let ix1: number;
+  if (wrapU) {
+    ix0 = ((ix % w) + w) % w;
+    ix1 = (((ix + 1) % w) + w) % w;
+  } else {
+    ix0 = Math.max(0, Math.min(w - 1, ix));
+    ix1 = Math.max(0, Math.min(w - 1, ix + 1));
+  }
+  const iy0 = Math.max(0, Math.min(h - 1, iy));
+  const iy1 = Math.max(0, Math.min(h - 1, iy + 1));
+  const i00 = (iy0 * w + ix0) * 4;
+  const i10 = (iy0 * w + ix1) * 4;
+  const i01 = (iy1 * w + ix0) * 4;
+  const i11 = (iy1 * w + ix1) * 4;
+  const w00 = (1 - fx) * (1 - fy);
+  const w10 = fx * (1 - fy);
+  const w01 = (1 - fx) * fy;
+  const w11 = fx * fy;
+
+  out[0] = Math.round(
+    data[i00]! * w00 + data[i10]! * w10 + data[i01]! * w01 + data[i11]! * w11,
+  );
+  out[1] = Math.round(
+    data[i00 + 1]! * w00 + data[i10 + 1]! * w10 + data[i01 + 1]! * w01 + data[i11 + 1]! * w11,
+  );
+  out[2] = Math.round(
+    data[i00 + 2]! * w00 + data[i10 + 2]! * w10 + data[i01 + 2]! * w01 + data[i11 + 2]! * w11,
+  );
+  out[3] = Math.round(
+    data[i00 + 3]! * w00 + data[i10 + 3]! * w10 + data[i01 + 3]! * w01 + data[i11 + 3]! * w11,
+  );
+}
+
+export function sampleRgbaBilinear(
+  buf: RgbaBuffer,
+  u: number,
+  v: number,
+  wrapU = false,
+): [number, number, number, number] {
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  sampleRgbaBilinearInto(buf, u, v, wrapU, out);
+  return out;
+}
+
+function sampleNearestInto(
+  buf: RgbaBuffer,
+  u: number,
+  v: number,
+  wrapU: boolean,
+  out: Float64Array | number[],
+): void {
+  const w = buf.width;
+  const h = buf.height;
+  const data = buf.data;
+  const uClamped = wrapU ? ((u % 1) + 1) % 1 : Math.max(0, Math.min(1, u));
+  const vClamped = Math.max(0, Math.min(1, v));
+  let px = Math.floor(uClamped * w);
+  if (wrapU) {
+    px = ((px % w) + w) % w;
+  } else {
+    px = Math.max(0, Math.min(w - 1, px));
+  }
+  const py = Math.max(0, Math.min(h - 1, Math.floor((1 - vClamped) * h)));
+  const idx = (py * w + px) * 4;
+  out[0] = data[idx]!;
+  out[1] = data[idx + 1]!;
+  out[2] = data[idx + 2]!;
+  out[3] = data[idx + 3]!;
+}
+
+/** Scalar Catmull-Rom bicubic sampler writing directly into `out` (no tuple/object allocations). */
+function sampleBicubicInto(
+  buf: RgbaBuffer,
+  u: number,
+  v: number,
+  wrapU: boolean,
+  out: Float64Array | number[],
+): void {
+  const w = buf.width;
+  const h = buf.height;
+  const data = buf.data;
+  const uClamped = wrapU ? ((u % 1) + 1) % 1 : Math.max(0, Math.min(1, u));
+  const vClamped = Math.max(0, Math.min(1, v));
+  const gx = uClamped * w - 0.5;
+  const gy = (1 - vClamped) * h - 0.5;
+  const ix = Math.floor(gx);
+  const iy = Math.floor(gy);
+  const fx = gx - ix;
+  const fy = gy - iy;
+
+  const wxm1 = cubicWeight(-1 - fx);
+  const wx0 = cubicWeight(-fx);
+  const wxp1 = cubicWeight(1 - fx);
+  const wxp2 = cubicWeight(2 - fx);
+
+  let px0: number;
+  let px1: number;
+  let px2: number;
+  let px3: number;
+  if (wrapU) {
+    px0 = (((ix - 1) % w) + w) % w;
+    px1 = ((ix % w) + w) % w;
+    px2 = (((ix + 1) % w) + w) % w;
+    px3 = (((ix + 2) % w) + w) % w;
+  } else {
+    px0 = Math.max(0, Math.min(w - 1, ix - 1));
+    px1 = Math.max(0, Math.min(w - 1, ix));
+    px2 = Math.max(0, Math.min(w - 1, ix + 1));
+    px3 = Math.max(0, Math.min(w - 1, ix + 2));
+  }
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let aSum = 0;
+  for (let m = -1; m <= 2; m++) {
+    const wy = cubicWeight(m - fy);
+    const py = Math.max(0, Math.min(h - 1, iy + m));
+    const rowBase = py * w;
+    const i0 = (rowBase + px0) * 4;
+    const i1 = (rowBase + px1) * 4;
+    const i2 = (rowBase + px2) * 4;
+    const i3 = (rowBase + px3) * 4;
+    rSum +=
+      (data[i0]! * wxm1 + data[i1]! * wx0 + data[i2]! * wxp1 + data[i3]! * wxp2) * wy;
+    gSum +=
+      (data[i0 + 1]! * wxm1 +
+        data[i1 + 1]! * wx0 +
+        data[i2 + 1]! * wxp1 +
+        data[i3 + 1]! * wxp2) *
+      wy;
+    bSum +=
+      (data[i0 + 2]! * wxm1 +
+        data[i1 + 2]! * wx0 +
+        data[i2 + 2]! * wxp1 +
+        data[i3 + 2]! * wxp2) *
+      wy;
+    aSum +=
+      (data[i0 + 3]! * wxm1 +
+        data[i1 + 3]! * wx0 +
+        data[i2 + 3]! * wxp1 +
+        data[i3 + 3]! * wxp2) *
+      wy;
+  }
+  out[0] = Math.max(0, Math.min(255, Math.round(rSum)));
+  out[1] = Math.max(0, Math.min(255, Math.round(gSum)));
+  out[2] = Math.max(0, Math.min(255, Math.round(bSum)));
+  out[3] = Math.max(0, Math.min(255, Math.round(aSum)));
+}
+
+/**
  * High-quality Catmull-Rom bicubic texture sampler.
  * (u, v) in [0, 1]^2 where u = left-to-right, v = bottom-to-top (row 0 is v = 1).
  */
@@ -528,4 +702,144 @@ export function sampleTargetTextureAt3D(
   return source.samplingMode === 'pixel'
     ? sampleRgbaNearest(source.faces[bestFace], fu, fv, false)
     : sampleRgbaBicubic(source.faces[bestFace], fu, fv, false);
+}
+
+export interface CompiledTargetSamplerOptions {
+  /**
+   * 'fast' swaps smooth Catmull-Rom bicubic for scalar bilinear (4x fewer taps, visually
+   * equivalent for live 3D/2D previews). Pixel-mode sampling always stays nearest-neighbor.
+   */
+  readonly interpolation?: 'default' | 'fast';
+}
+
+/** Allocation-free compiled sampler for the active target texture. */
+export interface CompiledTargetSampler {
+  /** Resolves which target cube face an outward physical cube normal points at. */
+  readonly resolveFaceForNormal: (normal: Vec3) => CubeFaceId;
+  /**
+   * Samples the target at physical 3D point (x, y, z) into `out[0..3]`.
+   * `precomputedFace` avoids repeated face selection in cube mode when supplied.
+   */
+  readonly sampleInto: (
+    x: number,
+    y: number,
+    z: number,
+    out: Float64Array | number[],
+    precomputedFace: CubeFaceId | null,
+  ) => void;
+}
+
+export function compileTargetSampler(
+  source: TargetTextureSource,
+  options?: CompiledTargetSamplerOptions,
+): CompiledTargetSampler {
+  const useFastBilinear =
+    source.samplingMode !== 'pixel' && options?.interpolation === 'fast';
+
+  if (source.mode === 'equirectangular') {
+    // Compose roll (Z) -> pitch (X) -> yaw (Y) into a 3x3 rotation matrix once.
+    const rot = source.rotation;
+    let rxx = 1;
+    let rxy = 0;
+    let rxz = 0;
+    let ryx = 0;
+    let ryy = 1;
+    let ryz = 0;
+    let rzx = 0;
+    let rzy = 0;
+    let rzz = 1;
+    if (rot && (rot.yawDeg !== 0 || rot.pitchDeg !== 0 || rot.rollDeg !== 0)) {
+      const ex = rotateEulerDeg({ x: 1, y: 0, z: 0 }, rot);
+      const ey = rotateEulerDeg({ x: 0, y: 1, z: 0 }, rot);
+      const ez = rotateEulerDeg({ x: 0, y: 0, z: 1 }, rot);
+      rxx = ex.x; rxy = ex.y; rxz = ex.z;
+      ryx = ey.x; ryy = ey.y; ryz = ey.z;
+      rzx = ez.x; rzy = ez.y; rzz = ez.z;
+    }
+    const panorama = source.panorama;
+    const isPixel = source.samplingMode === 'pixel';
+    const twoPi = Math.PI * 2;
+    const invPi = 1 / Math.PI;
+
+    return {
+      resolveFaceForNormal: () => 'front',
+      sampleInto: (x, y, z, out) => {
+        const tx = rxx * x + ryx * y + rzx * z;
+        const ty = rxy * x + ryy * y + rzy * z;
+        const tz = rxz * x + ryz * y + rzz * z;
+        const r = Math.sqrt(tx * tx + ty * ty + tz * tz);
+        let lat = 0;
+        if (r > 1e-12) {
+          const ny = ty / r;
+          lat = Math.asin(ny > 1 ? 1 : ny < -1 ? -1 : ny);
+        }
+        const u = Math.atan2(tx, tz) / twoPi + 0.5;
+        const v = lat * invPi + 0.5;
+        if (isPixel) {
+          sampleNearestInto(panorama, u, v, true, out);
+        } else if (useFastBilinear) {
+          sampleRgbaBilinearInto(panorama, u, v, true, out);
+        } else {
+          sampleBicubicInto(panorama, u, v, true, out);
+        }
+      },
+    };
+  }
+
+  // Compose rotatePointForOrientation (pole roll + blowhole mapping) into a matrix once.
+  const blowhole = source.blowholeFace ?? 'bottom';
+  const poleRoll = source.poleRollDeg ?? 0;
+  const mx = rotatePointForOrientation({ x: 1, y: 0, z: 0 }, blowhole, poleRoll);
+  const my = rotatePointForOrientation({ x: 0, y: 1, z: 0 }, blowhole, poleRoll);
+  const mz = rotatePointForOrientation({ x: 0, y: 0, z: 1 }, blowhole, poleRoll);
+  const m00 = mx.x; const m01 = mx.y; const m02 = mx.z;
+  const m10 = my.x; const m11 = my.y; const m12 = my.z;
+  const m20 = mz.x; const m21 = mz.y; const m22 = mz.z;
+  const faces = source.faces;
+  const isPixel = source.samplingMode === 'pixel';
+
+  const dominate = (tx: number, ty: number, tz: number): CubeFaceId => {
+    const ax = Math.abs(tx);
+    const ay = Math.abs(ty);
+    const az = Math.abs(tz);
+    if (ay >= ax && ay >= az) return ty >= 0 ? 'top' : 'bottom';
+    if (ax >= ay && ax >= az) return tx >= 0 ? 'right' : 'left';
+    return tz >= 0 ? 'front' : 'back';
+  };
+
+  const resolveFaceForNormal = (normal: Vec3): CubeFaceId => {
+    const tx = m00 * normal.x + m10 * normal.y + m20 * normal.z;
+    const ty = m01 * normal.x + m11 * normal.y + m21 * normal.z;
+    const tz = m02 * normal.x + m12 * normal.y + m22 * normal.z;
+    return dominate(tx, ty, tz);
+  };
+
+  return {
+    resolveFaceForNormal,
+    sampleInto: (x, y, z, out, precomputedFace) => {
+      const tx = m00 * x + m10 * y + m20 * z;
+      const ty = m01 * x + m11 * y + m21 * z;
+      const tz = m02 * x + m12 * y + m22 * z;
+      const faceId = precomputedFace ?? dominate(tx, ty, tz);
+      const frame = CUBE_FACE_FRAMES[faceId];
+      const fu =
+        ((tx * frame.tangentU.x + ty * frame.tangentU.y + tz * frame.tangentU.z) /
+          CUBE_HALF_SIZE +
+          1) *
+        0.5;
+      const fv =
+        ((tx * frame.tangentV.x + ty * frame.tangentV.y + tz * frame.tangentV.z) /
+          CUBE_HALF_SIZE +
+          1) *
+        0.5;
+      const tex = faces[faceId];
+      if (isPixel) {
+        sampleNearestInto(tex, fu, fv, false, out);
+      } else if (useFastBilinear) {
+        sampleRgbaBilinearInto(tex, fu, fv, false, out);
+      } else {
+        sampleBicubicInto(tex, fu, fv, false, out);
+      }
+    },
+  };
 }

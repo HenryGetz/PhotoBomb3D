@@ -1,5 +1,5 @@
 import type { CubeFaceId, RgbaBuffer } from '../origami/index.ts';
-import { sampleRgbaBicubic, sampleRgbaNearest, type CubeTextureFaces, type SamplingMode } from '../baker/index.ts';
+import { sampleRgbaBicubic, sampleRgbaBilinearInto, sampleRgbaNearest, type CubeTextureFaces, type SamplingMode } from '../baker/index.ts';
 
 export type CrossNetLayout = '4x3' | '3x4';
 
@@ -10,6 +10,8 @@ export interface CrossNetOptions {
   readonly offsetX?: number;
   readonly offsetY?: number;
   readonly scale?: number;
+  /** 'bilinear' is faster for interactive preset extraction; default 'bicubic' preserves fidelity. */
+  readonly interpolation?: 'bicubic' | 'bilinear';
 }
 
 export interface FaceTransformOptions {
@@ -48,6 +50,7 @@ export function extractCrossNetFaces(
   const offsetX = options?.offsetX ?? 0;
   const offsetY = options?.offsetY ?? 0;
   const scale = options?.scale ?? 1;
+  const useBilinear = options?.interpolation === 'bilinear';
 
   const cols = layout === '4x3' ? 4 : 3;
   const rows = layout === '4x3' ? 3 : 4;
@@ -75,6 +78,7 @@ export function extractCrossNetFaces(
         };
 
   const faces = {} as CubeTextureFaces;
+  const sampleOut: [number, number, number, number] = [0, 0, 0, 0];
   for (const faceId of ['top', 'bottom', 'front', 'back', 'left', 'right'] as const) {
     const spec = cellMap[faceId];
     const out = new Uint8ClampedArray(outSize * outSize * 4);
@@ -93,12 +97,20 @@ export function extractCrossNetFaces(
         const srcX = xStart + (spec.rot180 ? 1 - lx : lx) * cellW;
         const uNorm = srcX / net.width;
 
-        const [cr, cg, cb, ca] = sampleRgbaBicubic(net, uNorm, vNorm, false);
         const idx = (r * outSize + c) * 4;
-        out[idx] = cr;
-        out[idx + 1] = cg;
-        out[idx + 2] = cb;
-        out[idx + 3] = ca;
+        if (useBilinear) {
+          sampleRgbaBilinearInto(net, uNorm, vNorm, false, sampleOut);
+          out[idx] = sampleOut[0];
+          out[idx + 1] = sampleOut[1];
+          out[idx + 2] = sampleOut[2];
+          out[idx + 3] = sampleOut[3];
+        } else {
+          const [cr, cg, cb, ca] = sampleRgbaBicubic(net, uNorm, vNorm, false);
+          out[idx] = cr;
+          out[idx + 1] = cg;
+          out[idx + 2] = cb;
+          out[idx + 3] = ca;
+        }
       }
     }
     faces[faceId] = { width: outSize, height: outSize, data: out };

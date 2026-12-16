@@ -1679,3 +1679,54 @@ input[type='range']:focus-visible::-moz-range-thumb,
     padding: 0 8px;
   }
 }
+
+/* Mobile Safari smoothness & touch polish: no live blur over the WebGL canvas,
+   no native callout/selection on long-press over the 3D viewer, and hide the
+   long fold caption chip that collides with the top toolbar on small screens. */
+.viewport-stage,
+.viewport-stage canvas {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+@media (max-width: 767px) {
+  aside.sidebar,
+  .floating-fold-dock,
+  .viewport-stage .popover-panel,
+  .topbar .popover-panel,
+  .guided-hud,
+  .compare-mapper-hud {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .floating-fold-dock {
+    background: rgba(24, 24, 27, 0.97);
+  }
+
+  .guided-hud,
+  .compare-mapper-hud {
+    background: rgba(24, 24, 27, 0.97);
+  }
+
+  .sidebar-sections {
+    scroll-behavior: auto;
+    overscroll-behavior: contain;
+  }
+
+  .viewport-overlay-labels--inset {
+    right: 12px;
+  }
+
+  .viewport-overlay-labels [data-testid='fold-caption'] {
+    display: none;
+  }
+
+  .mobile-sheet-handle,
+  .mobile-sheet-tab,
+  .fold-tick-btn,
+  .segmented-btn {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
