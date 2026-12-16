@@ -1350,10 +1350,10 @@ input[type='range']:focus-visible::-moz-range-thumb,
     -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
     scroll-behavior: smooth;
-    scroll-padding-bottom: calc(28px + env(safe-area-inset-bottom));
-    padding: 10px max(12px, env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom))
-      max(12px, env(safe-area-inset-left));
-    gap: 10px;
+    scroll-padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    padding: 8px max(10px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom))
+      max(10px, env(safe-area-inset-left));
+    gap: 8px;
   }
 
   .advanced-print-panel {
@@ -1372,22 +1372,39 @@ input[type='range']:focus-visible::-moz-range-thumb,
 
   .sidebar-sections > .section[data-active='true'] {
     display: flex;
+    padding: 9px 10px;
+    gap: 7px;
+  }
+
+  .sidebar-sections > .section[data-active='true'][data-section='artwork'] .dropzone {
+    padding: 8px 10px;
   }
 
   .sidebar-sections > .section > .section-title {
     display: none;
   }
 
-  select,
-  input[type='text'],
-  input[type='number'] {
-    font-size: 16px;
+  select {
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.2;
     min-height: 40px;
   }
 
   .sample-select {
     max-width: 215px;
     min-width: 0;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  /* Keep 16px only on editable controls to prevent iOS Safari focus zoom. */
+  input[type='text'],
+  input[type='number'],
+  input[type='search'],
+  textarea {
+    font-size: 16px;
+    min-height: 40px;
   }
 
   .btn,

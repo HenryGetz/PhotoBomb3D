@@ -1,5 +1,10 @@
 import type { CubeTextureFaces } from '../baker/samplers.ts';
 import type { CubeFaceId, RgbaBuffer } from '../origami/index.ts';
+import {
+  AssetFetchError,
+  fetchCachedBinary,
+  fetchCachedJson,
+} from './assetCache.ts';
 
 export interface PlayerHeadLookupResult {
   readonly username: string;
@@ -327,31 +332,53 @@ export async function fetchMinecraftPlayerHeadFromSkinService(
   if (!clean) {
     throw new PlayerHeadError('Enter a Minecraft username.', 'input');
   }
-  let res: Response;
-  try {
-    res = await fetchImpl(`${MC_HEADS_SKIN_ENDPOINT}${encodeURIComponent(clean)}`, {
-      headers: { Accept: 'image/png' },
-    });
-  } catch {
-    throw new PlayerHeadError(
-      'Could not reach player lookup. Check your connection or upload a skin PNG below.',
-      'network',
-    );
-  }
-  if (res.status === 404 || res.status === 400) {
-    throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
-  }
-  if (!res.ok) {
-    throw new PlayerHeadError(
-      `Player lookup failed (HTTP ${res.status}). Try again or upload a skin PNG.`,
-      'server',
-    );
-  }
+  const url = `${MC_HEADS_SKIN_ENDPOINT}${encodeURIComponent(clean)}`;
   let skinBytes: Uint8Array;
-  try {
-    skinBytes = new Uint8Array(await res.arrayBuffer());
-  } catch {
-    throw new PlayerHeadError('Could not download that player skin PNG.', 'network');
+
+  if (fetchImpl === fetch && typeof window !== 'undefined') {
+    try {
+      skinBytes = new Uint8Array(await fetchCachedBinary(url, 12000));
+    } catch (err: unknown) {
+      if (err instanceof AssetFetchError) {
+        if (err.status === 404 || err.status === 400) {
+          throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
+        }
+        throw new PlayerHeadError(
+          `Player lookup failed (HTTP ${err.status}). Try again or upload a skin PNG.`,
+          'server',
+        );
+      }
+      throw new PlayerHeadError(
+        'Could not reach player lookup. Check your connection or upload a skin PNG below.',
+        'network',
+      );
+    }
+  } else {
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        headers: { Accept: 'image/png' },
+      });
+    } catch {
+      throw new PlayerHeadError(
+        'Could not reach player lookup. Check your connection or upload a skin PNG below.',
+        'network',
+      );
+    }
+    if (res.status === 404 || res.status === 400) {
+      throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
+    }
+    if (!res.ok) {
+      throw new PlayerHeadError(
+        `Player lookup failed (HTTP ${res.status}). Try again or upload a skin PNG.`,
+        'server',
+      );
+    }
+    try {
+      skinBytes = new Uint8Array(await res.arrayBuffer());
+    } catch {
+      throw new PlayerHeadError('Could not download that player skin PNG.', 'network');
+    }
   }
   // Invalid usernames return a 200 HTML page from this endpoint; require a real PNG.
   if (!hasPngSignature(skinBytes)) {
@@ -389,37 +416,65 @@ export async function fetchMinecraftPlayerHead(
   if (!clean) {
     throw new PlayerHeadError('Enter a Minecraft username.', 'input');
   }
-  let res: Response;
-  try {
-    res = await fetchImpl(`${ASHCON_USER_ENDPOINT}${encodeURIComponent(clean)}`, {
-      headers: { Accept: 'application/json' },
-    });
-  } catch {
-    throw new PlayerHeadError(
-      'Could not reach player lookup. Check your connection or upload a skin PNG below.',
-      'network',
-    );
-  }
-  if (res.status === 404 || res.status === 400) {
-    throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
-  }
-  if (res.status === 429) {
-    throw new PlayerHeadError(
-      'Player lookup is rate-limited right now. Try again shortly or upload a skin PNG.',
-      'rate_limited',
-    );
-  }
-  if (!res.ok) {
-    throw new PlayerHeadError(
-      `Player lookup failed (HTTP ${res.status}). Try again or upload a skin PNG.`,
-      'server',
-    );
-  }
+  const url = `${ASHCON_USER_ENDPOINT}${encodeURIComponent(clean)}`;
   let json: unknown;
-  try {
-    json = await res.json();
-  } catch {
-    throw new PlayerHeadError('Player lookup returned an invalid response.', 'server');
+
+  if (fetchImpl === fetch && typeof window !== 'undefined') {
+    try {
+      json = await fetchCachedJson<unknown>(url, 12000);
+    } catch (err: unknown) {
+      if (err instanceof AssetFetchError) {
+        if (err.status === 404 || err.status === 400) {
+          throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
+        }
+        if (err.status === 429) {
+          throw new PlayerHeadError(
+            'Player lookup is rate-limited right now. Try again shortly or upload a skin PNG.',
+            'rate_limited',
+          );
+        }
+        throw new PlayerHeadError(
+          `Player lookup failed (HTTP ${err.status}). Try again or upload a skin PNG.`,
+          'server',
+        );
+      }
+      throw new PlayerHeadError(
+        'Could not reach player lookup. Check your connection or upload a skin PNG below.',
+        'network',
+      );
+    }
+  } else {
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      throw new PlayerHeadError(
+        'Could not reach player lookup. Check your connection or upload a skin PNG below.',
+        'network',
+      );
+    }
+    if (res.status === 404 || res.status === 400) {
+      throw new PlayerHeadError('User not found. Check the username and try again.', 'not_found');
+    }
+    if (res.status === 429) {
+      throw new PlayerHeadError(
+        'Player lookup is rate-limited right now. Try again shortly or upload a skin PNG.',
+        'rate_limited',
+      );
+    }
+    if (!res.ok) {
+      throw new PlayerHeadError(
+        `Player lookup failed (HTTP ${res.status}). Try again or upload a skin PNG.`,
+        'server',
+      );
+    }
+    try {
+      json = await res.json();
+    } catch {
+      throw new PlayerHeadError('Player lookup returned an invalid response.', 'server');
+    }
   }
   const parsed = parseAshconUserSkin(json);
   let skinBytes: Uint8Array | null = null;
@@ -431,9 +486,13 @@ export async function fetchMinecraftPlayerHead(
     }
   } else if (parsed.skinUrl) {
     try {
-      const skinRes = await fetchImpl(parsed.skinUrl);
-      if (!skinRes.ok) throw new Error(`HTTP ${skinRes.status}`);
-      skinBytes = new Uint8Array(await skinRes.arrayBuffer());
+      if (fetchImpl === fetch && typeof window !== 'undefined') {
+        skinBytes = new Uint8Array(await fetchCachedBinary(parsed.skinUrl, 12000));
+      } else {
+        const skinRes = await fetchImpl(parsed.skinUrl);
+        if (!skinRes.ok) throw new Error(`HTTP ${skinRes.status}`);
+        skinBytes = new Uint8Array(await skinRes.arrayBuffer());
+      }
     } catch {
       throw new PlayerHeadError('Could not download that player skin PNG.', 'network');
     }

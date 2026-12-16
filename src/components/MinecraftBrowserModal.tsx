@@ -34,6 +34,8 @@ import {
   rgbaBufferToPngDataUrl,
   type PlayerHeadLookupResult,
 } from '../presets/minecraftPlayerHead.ts';
+import { fetchCachedBinary, readCachedBinary } from '../presets/assetCache.ts';
+import { yieldForPaintFrame } from '../utils/paint.ts';
 import './minecraft-modal.css';
 
 export interface MinecraftBrowserModalProps {
@@ -73,10 +75,15 @@ const LEAF_THUMB_BACKING = 'rgb(28, 52, 22)';
 const tintedThumbCache = new Map<string, Promise<string>>();
 
 async function renderTintedThumbnailDataUrl(src: string, textureName: string): Promise<string> {
+  const bytes = await fetchCachedBinary(src, 15000);
+  const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
   const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.src = src;
-  await img.decode();
+  try {
+    img.src = blobUrl;
+    await img.decode();
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
   const frame = Math.max(1, Math.min(img.naturalWidth, img.naturalHeight));
   const canvas = document.createElement('canvas');
   canvas.width = frame;
@@ -129,6 +136,28 @@ const BlockThumb: React.FC<{
   const src = texture ? getMinecraftTexturePreviewUrl(texture, version) : null;
   const needsTint = texture !== null && shouldApplyBiomeTint(texture);
   const [tintResult, setTintResult] = useState<{ src: string; url: string | null } | null>(null);
+  const [cachedResult, setCachedResult] = useState<{ src: string; url: string | null } | null>(null);
+
+  useEffect(() => {
+    if (!src || needsTint) return undefined;
+    let cancelled = false;
+    void readCachedBinary(src)
+      .then((bytes) => {
+        if (cancelled) return;
+        if (bytes) {
+          const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+          setCachedResult({ src, url: blobUrl });
+        } else {
+          setCachedResult({ src, url: null });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCachedResult({ src, url: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [src, needsTint]);
 
   useEffect(() => {
     if (!src || !needsTint) return undefined;
@@ -147,7 +176,13 @@ const BlockThumb: React.FC<{
 
   const tintPending = needsTint && tintResult?.src !== src;
   const tintedUrl = needsTint && tintResult?.src === src ? tintResult.url : null;
-  const displaySrc = needsTint ? (tintedUrl ?? (tintPending ? null : src)) : src;
+  const cachePending = !needsTint && cachedResult?.src !== src;
+  const cachedUrl = !needsTint && cachedResult?.src === src ? cachedResult.url : null;
+  const displaySrc = needsTint
+    ? (tintedUrl ?? (tintPending ? null : src))
+    : cachePending
+      ? null
+      : (cachedUrl ?? src);
   const showFallback = !displaySrc || failedSrc === displaySrc;
 
   return (
@@ -197,6 +232,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
   // Player Head tab state
   const [headUsername, setHeadUsername] = useState('');
   const [headLoading, setHeadLoading] = useState(false);
+  const [headApplying, setHeadApplying] = useState(false);
   const [headError, setHeadError] = useState<string | null>(null);
   const [headResult, setHeadResult] = useState<HeadLookupResult | null>(null);
   const headSeqRef = useRef(0);
@@ -271,6 +307,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
     setLoadingBlockId(null);
     setHeadUsername('');
     setHeadLoading(false);
+    setHeadApplying(false);
     setHeadError(null);
     setHeadResult(null);
     setSheetDragY(0);
@@ -320,6 +357,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
       const seq = ++loadSeqRef.current;
       setLoadingBlockId(cleanId);
       setLoadError(null);
+      await yieldForPaintFrame();
 
       try {
         const faces = await loadMinecraftBlockFaces(cleanId, selectedVersion, 256);
@@ -358,6 +396,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
       const seq = ++headSeqRef.current;
       setHeadLoading(true);
       setHeadError(null);
+      await yieldForPaintFrame();
       try {
         let fetched: PlayerHeadLookupResult;
         try {
@@ -401,6 +440,7 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
     const seq = ++headSeqRef.current;
     setHeadLoading(true);
     setHeadError(null);
+    await yieldForPaintFrame();
     try {
       const skin = await decodeSkinFileToRgba(file);
       const faces = composePlayerHeadFaces(skin, 256);
@@ -957,17 +997,26 @@ export const MinecraftBrowserModal: React.FC<MinecraftBrowserModalProps> = ({
                       type="button"
                       className="mc-btn-primary mc-head-apply-btn"
                       data-testid="mc-head-apply"
-                      disabled={headLoading}
+                      disabled={headLoading || headApplying}
                       onClick={() => {
-                        onSelectPlayerHead({
-                          username: headResult.username,
-                          faces: headResult.faces,
-                        });
-                        requestClose();
+                        if (headLoading || headApplying) return;
+                        setHeadApplying(true);
+                        void (async () => {
+                          await yieldForPaintFrame();
+                          onSelectPlayerHead({
+                            username: headResult.username,
+                            faces: headResult.faces,
+                          });
+                          requestClose();
+                        })();
                       }}
                     >
-                      <Check size={14} />
-                      <span>Use This Head</span>
+                      {headApplying ? (
+                        <Loader2 size={14} className="mc-spin" />
+                      ) : (
+                        <Check size={14} />
+                      )}
+                      <span>{headApplying ? 'Applying…' : 'Use This Head'}</span>
                     </button>
                     <span className="mc-head-hint">
                       Wraps pixel-crisp with the seam-free front and blowhole aligned to the head.

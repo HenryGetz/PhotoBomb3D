@@ -37,6 +37,10 @@ export interface SceneOptions {
   readonly guidedPreviewPlacements?: Partial<Record<CubeFaceId, GuidedPreviewRole>> | null;
   readonly guidedBlowholeSlot?: CubeFaceId | null;
   readonly samplingMode?: SamplingMode;
+  /** Vertical framing shift in CSS pixels (positive shifts the subject upward in view). */
+  readonly framingShiftPx?: number;
+  /** Camera zoom multiplier for responsive framing (1 = default). */
+  readonly framingZoom?: number;
 }
 
 export interface SceneInteractionCallbacks {
@@ -1228,12 +1232,13 @@ export class WaterbombViewerController {
     const w = this.renderer.domElement.width / (this.renderer.getPixelRatio() || 1);
     const h = this.renderer.domElement.height / (this.renderer.getPixelRatio() || 1);
 
+    const shiftPx = this.currentOptions.framingShiftPx ?? 0;
+    const zoom = this.currentOptions.framingZoom ?? 1;
     if (this.currentOptions.viewportMode === 'compare') {
       const halfW = Math.floor(w / 2);
-      this.cameraMain.aspect = halfW / Math.max(1, h);
-      this.cameraMain.updateProjectionMatrix();
-      this.cameraRef.aspect = (w - halfW) / Math.max(1, h);
-      this.cameraRef.updateProjectionMatrix();
+      const rightW = w - halfW;
+      this.applyCameraFraming(this.cameraMain, halfW, h, shiftPx, zoom);
+      this.applyCameraFraming(this.cameraRef, rightW, h, 0, zoom);
 
       // Left half: Target Reference Cube
       this.renderer.setViewport(0, 0, halfW, h);
@@ -1241,15 +1246,33 @@ export class WaterbombViewerController {
       this.renderer.render(this.sceneRef, this.cameraRef);
 
       // Right half: Simulated Folded Waterbomb
-      this.renderer.setViewport(halfW, 0, w - halfW, h);
-      this.renderer.setScissor(halfW, 0, w - halfW, h);
+      this.renderer.setViewport(halfW, 0, rightW, h);
+      this.renderer.setScissor(halfW, 0, rightW, h);
       this.renderer.render(this.sceneMain, this.cameraMain);
     } else {
-      this.cameraMain.aspect = w / Math.max(1, h);
-      this.cameraMain.updateProjectionMatrix();
+      this.applyCameraFraming(this.cameraMain, w, h, shiftPx, zoom);
       this.renderer.setViewport(0, 0, w, h);
       this.renderer.setScissor(0, 0, w, h);
       this.renderer.render(this.sceneMain, this.cameraMain);
+    }
+  }
+
+  private applyCameraFraming(
+    camera: THREE.PerspectiveCamera,
+    width: number,
+    height: number,
+    shiftPx: number,
+    zoom: number,
+  ): void {
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    camera.zoom = zoom;
+    if (Math.abs(shiftPx) > 0.5) {
+      camera.setViewOffset(safeW, safeH, 0, shiftPx, safeW, safeH);
+    } else {
+      camera.clearViewOffset();
+      camera.aspect = safeW / safeH;
+      camera.updateProjectionMatrix();
     }
   }
 

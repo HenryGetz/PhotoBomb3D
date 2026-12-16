@@ -292,13 +292,25 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
     await assertCraftControlsAndPalette(page);
     await page.getByTestId('btn-view-options').click();
 
-    // 2. Plain-English fold caption shows teaching step while folding
+    // 2. Plain-English fold caption shows teaching step while folding & stage buttons tween smoothly
     await page.getByTestId('stage-pockets').click();
-    await page.waitForTimeout(120);
     await expect(page.getByTestId('fold-caption')).toContainText('Step 4 of 6:');
+    await page.waitForFunction(() => {
+      const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st && Math.abs(st.foldT - 3) < 0.05;
+    });
     await page.getByTestId('stage-inflated').click();
-    await page.waitForTimeout(120);
-    await expect(page.getByTestId('fold-caption')).toContainText('Drag to orbit');
+    const midTweenT = await page.evaluate(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      return (window as unknown as WindowWithHooks).__waterbombTestHooks!.getState().foldT;
+    });
+    expect(midTweenT).toBeGreaterThan(3.05);
+    expect(midTweenT).toBeLessThan(4.95);
+    await expect(page.getByTestId('fold-caption')).toHaveCount(0, { timeout: 3000 });
+    await page.waitForFunction(() => {
+      const st = (window as unknown as WindowWithHooks).__waterbombTestHooks?.getState();
+      return !!st && Math.abs(st.foldT - 5) < 0.01;
+    });
 
     // 3. Switch to Calibration Cube via Diagnostics & Verify telemetry + Seam-Free WebGL accuracy
     await page.getByTestId('btn-diagnostics-menu').click();
@@ -1307,7 +1319,17 @@ test.describe('Waterbomb WebGL Simulator & End-to-End Verification', () => {
       expect(mobileStartup.state.activePreset).toBe('mario_question_block');
       expect(mobileStartup.optionCount).toBe(10);
       expect(mobileStartup.sampleValue).toBe('mario_question_block');
-      await expect(page.getByTestId('fold-caption')).toContainText('Pinch to zoom');
+      await expect(page.getByTestId('fold-caption')).toHaveCount(0);
+      const mobileControlType = await page.evaluate(() => {
+        const select = document.querySelector<HTMLSelectElement>('select.sample-select')!;
+        const browse = document.querySelector<HTMLElement>('[data-testid="btn-browse-minecraft"]')!;
+        return {
+          selectFontSize: parseFloat(getComputedStyle(select).fontSize),
+          browseFontSize: parseFloat(getComputedStyle(browse).fontSize),
+        };
+      });
+      expect(mobileControlType.selectFontSize).toBeGreaterThanOrEqual(12);
+      expect(mobileControlType.selectFontSize).toBeLessThanOrEqual(14);
       await expect(page.getByTestId('artwork-dropzone')).toContainText('Tap to choose from Photos or Files');
       await expect(page.getByTestId('artwork-dropzone')).toContainText(
         'Upload cube net, 360° map, or 6 images',

@@ -70,6 +70,7 @@ import {
   loadPlanetPanorama,
   loadTechnobladeHeadFaces,
   parsePlanetPresetId,
+  warmFeaturedMinecraftAssets,
   type MinecraftVersion,
   type PresetId,
 } from './presets/index.ts';
@@ -104,6 +105,7 @@ import {
 import { MiniCubeNet } from './components/MiniCubeNet.tsx';
 import { CrossNetPreview, FaceThumbnail } from './components/TexturePreviews.tsx';
 import { MinecraftBrowserModal } from './components/MinecraftBrowserModal.tsx';
+import { yieldForPaintFrame } from './utils/paint.ts';
 
 type InputTab = 'presets' | 'cross' | 'faces' | 'equirectangular';
 type MobileSheetTab = 'artwork' | 'mapping' | 'print';
@@ -310,7 +312,7 @@ export const App: React.FC = () => {
   const [exportToast, setExportToast] = useState<{ kind: 'saved' | 'error'; message: string } | null>(
     null,
   );
-  const [isLoadingCdnBlock, setIsLoadingCdnBlock] = useState<string | null>(null);
+  const [assetLoadingLabel, setAssetLoadingLabel] = useState<string | null>(null);
   const exportToastTimerRef = useRef<number | null>(null);
   const [verificationReport, setVerificationReport] = useState<RoundTripVerificationReport | null>(
     null,
@@ -329,6 +331,11 @@ export const App: React.FC = () => {
   const bakeReqIdRef = useRef(0);
   const cdnUpgradeSeqRef = useRef(0);
   const presetLoadSeqRef = useRef(0);
+  const foldTRef = useRef(foldT);
+  const foldTweenRafRef = useRef<number | null>(null);
+  const bakeWaitersRef = useRef<Array<() => void>>([]);
+  const assetLoadingTokenRef = useRef(0);
+  const hasWarmedFeaturedRef = useRef(false);
   const latestCdnGuardRef = useRef({
     inputTab,
     activePreset,
@@ -359,14 +366,102 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    foldTRef.current = foldT;
+  }, [foldT]);
+
+  const isTouchOrMobile = isMobileViewport || isCoarsePointer;
+
+  const cancelFoldTween = useCallback(() => {
+    if (foldTweenRafRef.current !== null) {
+      cancelAnimationFrame(foldTweenRafRef.current);
+      foldTweenRafRef.current = null;
+    }
+  }, []);
+
+  const setFoldTImmediate = useCallback(
+    (value: number) => {
+      cancelFoldTween();
+      foldTRef.current = value;
+      setFoldT(value);
+    },
+    [cancelFoldTween],
+  );
+
+  const animateFoldTo = useCallback(
+    (target: number) => {
+      cancelFoldTween();
+      const start = foldTRef.current;
+      const delta = target - start;
+      if (Math.abs(delta) < 0.001) {
+        foldTRef.current = target;
+        setFoldT(target);
+        return;
+      }
+      const duration = Math.min(700, 260 + Math.abs(delta) * 95);
+      const startTime = performance.now();
+      const easeInOutCubic = (x: number) =>
+        x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      const step = (now: number) => {
+        const progress = Math.min(1, (now - startTime) / duration);
+        const value = start + delta * easeInOutCubic(progress);
+        foldTRef.current = value;
+        setFoldT(value);
+        if (progress < 1) {
+          foldTweenRafRef.current = requestAnimationFrame(step);
+        } else {
+          foldTweenRafRef.current = null;
+          foldTRef.current = target;
+          setFoldT(target);
+        }
+      };
+      foldTweenRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelFoldTween],
+  );
+
+  const waitForNextBakeComplete = useCallback(
+    () =>
+      new Promise<void>((resolve) => {
+        bakeWaitersRef.current.push(resolve);
+      }),
+    [],
+  );
+
+  const resolveBakeWaiters = useCallback(() => {
+    const waiters = bakeWaitersRef.current;
+    bakeWaitersRef.current = [];
+    for (const resolve of waiters) resolve();
+  }, []);
+
+  const beginAssetLoading = useCallback((label: string) => {
+    const token = ++assetLoadingTokenRef.current;
+    setAssetLoadingLabel(label);
+    return token;
+  }, []);
+
+  const endAssetLoadingIfCurrent = useCallback((token: number) => {
+    if (assetLoadingTokenRef.current === token) {
+      setAssetLoadingLabel(null);
+    }
+  }, []);
+
+  const cancelAssetLoading = useCallback(() => {
+    assetLoadingTokenRef.current++;
+    setAssetLoadingLabel(null);
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (exportToastTimerRef.current !== null) {
         window.clearTimeout(exportToastTimerRef.current);
       }
+      if (foldTweenRafRef.current !== null) {
+        cancelAnimationFrame(foldTweenRafRef.current);
+        foldTweenRafRef.current = null;
+      }
+      resolveBakeWaiters();
     };
-  }, []);
-
-  const isTouchOrMobile = isMobileViewport || isCoarsePointer;
+  }, [resolveBakeWaiters]);
 
   const previewBakeResolution = isMobileViewport ? 512 : 768;
 
@@ -517,6 +612,9 @@ export const App: React.FC = () => {
     async (preset: PresetId) => {
       const seq = ++presetLoadSeqRef.current;
       cdnUpgradeSeqRef.current++;
+      cancelFoldTween();
+      setIsPlaying(false);
+      cancelAssetLoading();
       setUploadedLabel(null);
       clearGuidedState();
 
@@ -554,11 +652,16 @@ export const App: React.FC = () => {
         setActivePreset(preset);
         setInputTab('presets');
         setDirectSheetOverride(null);
+        const token = beginAssetLoading("Loading Technoblade's Head...");
+        await yieldForPaintFrame();
         const faces = await loadTechnobladeHeadFaces(256);
         if (seq !== presetLoadSeqRef.current) return;
+        const bakeDone = waitForNextBakeComplete();
         setRawFaces(faces);
         resetFaceTransforms();
         applySeamlessFrontOrientation();
+        await bakeDone;
+        if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
       } else if (preset === 'minecraft_grass_block') {
         setActiveMinecraftBlock(null);
         setSamplingModeOverride(null);
@@ -639,17 +742,31 @@ export const App: React.FC = () => {
           setInputTab('presets');
           setDirectSheetOverride(null);
           setPanoRot(planet.defaultRotation);
+          const token = beginAssetLoading(`Loading ${planet.label}...`);
           // Instant deterministic procedural globe while the bundled 2:1 map decodes.
           setPanoRaw(generatePlanetFallbackPanorama(planetId, 1024, 512));
+          await yieldForPaintFrame();
           const loaded = await loadPlanetPanorama(planet, (path) =>
             loadImageElementToRgba(resolveStaticAssetUrl(path)),
           );
           if (seq !== presetLoadSeqRef.current) return;
+          const bakeDone = waitForNextBakeComplete();
           setPanoRaw(loaded.buffer);
+          await bakeDone;
+          if (seq === presetLoadSeqRef.current) endAssetLoadingIfCurrent(token);
         }
       }
     },
-    [applySeamlessFrontOrientation, clearGuidedState, resetFaceTransforms],
+    [
+      applySeamlessFrontOrientation,
+      beginAssetLoading,
+      cancelAssetLoading,
+      cancelFoldTween,
+      clearGuidedState,
+      endAssetLoadingIfCurrent,
+      resetFaceTransforms,
+      waitForNextBakeComplete,
+    ],
   );
 
   // Guarded live CDN upgrade for instant Minecraft procedural presets (silently keeps procedural offline/404)
@@ -672,7 +789,7 @@ export const App: React.FC = () => {
           ? 'grass_block'
           : 'grass_normal';
     const label = targetPreset === 'minecraft_crafting_table' ? 'Crafting Table' : 'Grass Block';
-    setIsLoadingCdnBlock(label);
+    const token = beginAssetLoading(`Loading ${label}...`);
 
     loadMinecraftBlockFaces(blockId, minecraftVersion, 256)
       .then((faces) => {
@@ -684,24 +801,68 @@ export const App: React.FC = () => {
           cur.activeMinecraftBlock !== null ||
           cur.directSheetOverride !== null
         ) {
+          endAssetLoadingIfCurrent(token);
           return;
         }
+        const bakeDone = waitForNextBakeComplete();
         setRawFaces(faces);
+        void bakeDone.then(() => {
+          if (!cancelled && seq === cdnUpgradeSeqRef.current) {
+            endAssetLoadingIfCurrent(token);
+          }
+        });
       })
       .catch(() => {
         // Silently retain instant procedural pixel art when offline or CDN unreachable
-      })
-      .finally(() => {
         if (!cancelled && seq === cdnUpgradeSeqRef.current) {
-          setIsLoadingCdnBlock(null);
+          endAssetLoadingIfCurrent(token);
         }
       });
 
     return () => {
       cancelled = true;
-      setIsLoadingCdnBlock(null);
+      endAssetLoadingIfCurrent(token);
     };
-  }, [inputTab, activePreset, activeMinecraftBlock, minecraftVersion, cdnRefreshTick]);
+  }, [
+    beginAssetLoading,
+    endAssetLoadingIfCurrent,
+    inputTab,
+    activePreset,
+    activeMinecraftBlock,
+    minecraftVersion,
+    cdnRefreshTick,
+    waitForNextBakeComplete,
+  ]);
+
+  // Warm the persistent asset cache for the featured blocks during browser idle time,
+  // only after the initial frame has rendered.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+    let timeoutId: number | null = null;
+    let idleId: number | null = null;
+    const runWarm = () => {
+      if (cancelled || hasWarmedFeaturedRef.current) return;
+      hasWarmedFeaturedRef.current = true;
+      void warmFeaturedMinecraftAssets('1.21.4');
+    };
+    const raf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(runWarm, { timeout: 2500 });
+      } else {
+        timeoutId = window.setTimeout(runWarm, 900);
+      }
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, []);
 
   // Run Web Worker bake whenever activeSource or bake settings change
   useEffect(() => {
@@ -721,6 +882,7 @@ export const App: React.FC = () => {
       setVerificationReport(null);
       setDiffHeatmapFaces(null);
       setBakeCount((c) => c + 1);
+      resolveBakeWaiters();
       return;
     }
 
@@ -790,6 +952,7 @@ export const App: React.FC = () => {
       setVerificationReport(report);
       setDiffHeatmapFaces(buildDiffHeatmapFaces(expectedFaces, simFolded.faces));
       setBakeCount((c) => c + 1);
+      resolveBakeWaiters();
     };
 
     if (typeof Worker !== 'undefined') {
@@ -829,6 +992,7 @@ export const App: React.FC = () => {
     printLayout.sheetMm,
     bleedMm,
     previewSupersample,
+    resolveBakeWaiters,
   ]);
 
   useEffect(() => {
@@ -841,6 +1005,7 @@ export const App: React.FC = () => {
   // Playback animation loop for t in [0, 5]
   useEffect(() => {
     if (!isPlaying) return;
+    cancelFoldTween();
     let prev = performance.now();
     let raf = 0;
     const step = (now: number) => {
@@ -849,25 +1014,28 @@ export const App: React.FC = () => {
       setFoldT((cur) => {
         const next = cur + dt * 0.75;
         if (next >= 5) {
+          foldTRef.current = 5;
           setIsPlaying(false);
           return 5;
         }
+        foldTRef.current = next;
         return next;
       });
       raf = requestAnimationFrame(step);
     };
     raf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying]);
+  }, [isPlaying, cancelFoldTween]);
 
   const startGuidedMapping = useCallback(() => {
     if (!transformedFacesForNet) return;
     setIsPlaying(false);
+    cancelFoldTween();
     if (guidedMapStep === null) {
       guidedPrevFoldTRef.current = foldT;
     }
     setViewportMode('simulator');
-    setFoldT(5);
+    setFoldTImmediate(5);
     setGuidedMapStep('blowhole');
     setGuidedBlowholeFace(null);
     setHoveredGuidedTarget(null);
@@ -878,10 +1046,10 @@ export const App: React.FC = () => {
     setGuidedBlowholeFace(null);
     setHoveredGuidedTarget(null);
     if (guidedPrevFoldTRef.current !== null) {
-      setFoldT(guidedPrevFoldTRef.current);
+      setFoldTImmediate(guidedPrevFoldTRef.current);
       guidedPrevFoldTRef.current = null;
     }
-  }, []);
+  }, [setFoldTImmediate]);
 
   useEffect(() => {
     if (guidedMapStep === null) return;
@@ -3193,7 +3361,7 @@ export const App: React.FC = () => {
                       </strong>
                     </span>
                   </>
-                ) : guidedMapStep === null ? (
+                ) : guidedMapStep === null && (foldT < 4.95 || isPlaying) ? (
                   <span
                     className="viewport-chip"
                     data-testid="fold-caption"
@@ -3203,17 +3371,14 @@ export const App: React.FC = () => {
                       color: 'var(--text-muted)',
                     }}
                   >
-                    {foldT < 4.95 || isPlaying
-                      ? plainFoldCaptions[currentStageIndex]
-                      : isTouchOrMobile
-                        ? 'Drag to orbit · Pinch to zoom'
-                        : 'Drag to orbit · Drop any image here'}
+                    {plainFoldCaptions[currentStageIndex]}
                   </span>
                 ) : null}
-                {isLoadingCdnBlock && (
+                {assetLoadingLabel && (
                   <span
                     className="viewport-chip"
                     data-testid="cdn-loading-indicator"
+                    data-asset-loading="true"
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
@@ -3223,7 +3388,7 @@ export const App: React.FC = () => {
                     }}
                   >
                     <Loader2 size={11} className="ui-spin" />
-                    <span>Loading {isLoadingCdnBlock} textures…</span>
+                    <span>{assetLoadingLabel}</span>
                   </span>
                 )}
               </div>
@@ -3325,6 +3490,8 @@ export const App: React.FC = () => {
                         ? targetToCurrentSlot[guidedBlowholeFace]
                         : null,
                   samplingMode: effectiveSamplingMode,
+                  framingShiftPx: isMobileViewport && viewportMode !== 'compare' ? 67 : 0,
+                  framingZoom: isMobileViewport ? 0.93 : 1,
                 }}
                 interactions={{
                   onSelectTargetFace: handleSelectTargetFace,
@@ -3362,8 +3529,15 @@ export const App: React.FC = () => {
                     style={{ minWidth: 32, padding: '4px 8px' }}
                     title={isPlaying ? 'Pause folding animation' : 'Animate fold from flat sheet to inflated cube'}
                     onClick={() => {
-                      if (foldT >= 4.99 && !isPlaying) setFoldT(0);
-                      setIsPlaying((p) => !p);
+                      if (isPlaying) {
+                        setIsPlaying(false);
+                        return;
+                      }
+                      cancelFoldTween();
+                      if (foldTRef.current >= 4.99) {
+                        setFoldTImmediate(0);
+                      }
+                      setIsPlaying(true);
                     }}
                     data-testid="btn-play-fold"
                   >
@@ -3381,7 +3555,7 @@ export const App: React.FC = () => {
                     aria-label="Fold Progress"
                     onChange={(e) => {
                       setIsPlaying(false);
-                      setFoldT(Number(e.target.value));
+                      setFoldTImmediate(Number(e.target.value));
                     }}
                     data-testid="fold-slider"
                   />
@@ -3397,7 +3571,7 @@ export const App: React.FC = () => {
                       className={`fold-tick-btn ${Math.abs(foldT - st.t) < 0.25 ? 'active' : ''}`}
                       onClick={() => {
                         setIsPlaying(false);
-                        setFoldT(st.t);
+                        animateFoldTo(st.t);
                       }}
                       data-testid={`stage-${st.id}`}
                     >
@@ -3420,6 +3594,7 @@ export const App: React.FC = () => {
         onSelectBlock={({ id, name, version, faces }) => {
           cdnUpgradeSeqRef.current++;
           presetLoadSeqRef.current++;
+          cancelFoldTween();
           clearGuidedState();
           setDirectSheetOverride(null);
           setUploadedLabel(null);
@@ -3427,14 +3602,18 @@ export const App: React.FC = () => {
           // Reset the preset kind so a previously selected planet/graticule cannot shadow cube faces.
           setActivePreset('calibration');
           setInputTab('presets');
+          setSamplingModeOverride(null);
+          const token = beginAssetLoading(`Loading ${name}...`);
+          const bakeDone = waitForNextBakeComplete();
           setRawFaces(faces);
           resetFaceTransforms();
           applySeamlessFrontOrientation();
-          setSamplingModeOverride(null);
+          void bakeDone.then(() => endAssetLoadingIfCurrent(token));
         }}
         onSelectPlayerHead={({ username, faces }) => {
           cdnUpgradeSeqRef.current++;
           presetLoadSeqRef.current++;
+          cancelFoldTween();
           clearGuidedState();
           setDirectSheetOverride(null);
           setUploadedLabel(null);
@@ -3447,10 +3626,13 @@ export const App: React.FC = () => {
           // Reset the preset kind so a previously selected planet/graticule cannot shadow cube faces.
           setActivePreset('calibration');
           setInputTab('presets');
+          setSamplingModeOverride(null);
+          const token = beginAssetLoading(`Loading ${username}'s Head...`);
+          const bakeDone = waitForNextBakeComplete();
           setRawFaces(faces);
           resetFaceTransforms();
           applySeamlessFrontOrientation();
-          setSamplingModeOverride(null);
+          void bakeDone.then(() => endAssetLoadingIfCurrent(token));
         }}
       />
     </div>

@@ -1,5 +1,12 @@
 import type { CubeTextureFaces } from '../baker/samplers.ts';
 import type { CubeFaceId, RgbaBuffer } from '../origami/index.ts';
+import {
+  AssetFetchError,
+  clearAssetMemoryCache,
+  clearPersistentAssetCache,
+  fetchCachedBinary,
+  fetchCachedJson,
+} from './assetCache.ts';
 
 export type MinecraftVersion = '1.21.4' | '1.12.2' | '1.8.9';
 
@@ -1194,25 +1201,32 @@ const modelCache = new Map<string, MinecraftBlockModel>();
 const catalogCache = new Map<MinecraftVersion, MinecraftBlockCatalogEntry[]>();
 const allModelsLoaded = new Set<MinecraftVersion>();
 const textureBufferCache = new Map<string, RgbaBuffer>();
+const modelInflight = new Map<string, Promise<MinecraftBlockModel | null>>();
+const catalogInflight = new Map<MinecraftVersion, Promise<MinecraftBlockCatalogEntry[]>>();
+const textureInflight = new Map<string, Promise<RgbaBuffer>>();
+const warmedFeaturedVersions = new Set<MinecraftVersion>();
 
 export function clearMinecraftCdnCache(): void {
   modelCache.clear();
   catalogCache.clear();
   allModelsLoaded.clear();
   textureBufferCache.clear();
+  modelInflight.clear();
+  catalogInflight.clear();
+  textureInflight.clear();
+  warmedFeaturedVersions.clear();
+  clearAssetMemoryCache();
+  void clearPersistentAssetCache();
 }
 
 async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 12000): Promise<T> {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
-    if (!res.ok) {
-      throw new Error(`CDN HTTP ${res.status} for ${url}`);
+    return await fetchCachedJson<T>(url, timeoutMs);
+  } catch (err: unknown) {
+    if (err instanceof AssetFetchError) {
+      throw new Error(`CDN HTTP ${err.status} for ${url}`);
     }
-    return (await res.json()) as T;
-  } finally {
-    if (timer !== null) clearTimeout(timer);
+    throw err;
   }
 }
 
@@ -1224,27 +1238,36 @@ export async function fetchMinecraftModel(
   const cacheKey = `${version}:${cleanId}`;
   const cached = modelCache.get(cacheKey);
   if (cached) return cached;
+  const inflight = modelInflight.get(cacheKey);
+  if (inflight) return inflight;
 
-  // For 1.21.4, populate from _all.json if not yet fetched
-  if (version === '1.21.4' && !allModelsLoaded.has('1.21.4')) {
-    try {
-      await fetchMinecraftBlockCatalog('1.21.4');
-      const after = modelCache.get(cacheKey);
-      if (after) return after;
-    } catch {
-      // Fall back to direct individual model fetch below
+  const promise = (async (): Promise<MinecraftBlockModel | null> => {
+    // For 1.21.4, populate from _all.json if not yet fetched
+    if (version === '1.21.4' && !allModelsLoaded.has('1.21.4')) {
+      try {
+        await fetchMinecraftBlockCatalog('1.21.4');
+        const after = modelCache.get(cacheKey);
+        if (after) return after;
+      } catch {
+        // Fall back to direct individual model fetch below
+      }
     }
-  }
 
-  try {
-    const model = await fetchJsonWithTimeout<MinecraftBlockModel>(
-      getMinecraftModelUrl(cleanId, version),
-    );
-    modelCache.set(cacheKey, model);
-    return model;
-  } catch {
-    return null;
-  }
+    try {
+      const model = await fetchJsonWithTimeout<MinecraftBlockModel>(
+        getMinecraftModelUrl(cleanId, version),
+      );
+      modelCache.set(cacheKey, model);
+      return model;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    modelInflight.delete(cacheKey);
+  });
+
+  modelInflight.set(cacheKey, promise);
+  return promise;
 }
 
 function extractPreviewTextureFromTextures(
@@ -1285,82 +1308,100 @@ export async function fetchMinecraftBlockCatalog(
 ): Promise<MinecraftBlockCatalogEntry[]> {
   const cached = catalogCache.get(version);
   if (cached) return cached;
+  const inflight = catalogInflight.get(version);
+  if (inflight) return inflight;
 
-  if (version === '1.21.4') {
-    const url = `${getMinecraftCdnBase('1.21.4')}/models/block/_all.json`;
-    const allModels = await fetchJsonWithTimeout<Record<string, MinecraftBlockModel>>(url, 15000);
-    for (const [rawId, model] of Object.entries(allModels)) {
-      modelCache.set(`1.21.4:${normalizeModelId(rawId)}`, model);
-    }
-    allModelsLoaded.add('1.21.4');
+  const promise = (async (): Promise<MinecraftBlockCatalogEntry[]> => {
+    if (version === '1.21.4') {
+      const url = `${getMinecraftCdnBase('1.21.4')}/models/block/_all.json`;
+      const allModels = await fetchJsonWithTimeout<Record<string, MinecraftBlockModel>>(
+        url,
+        15000,
+      );
+      for (const [rawId, model] of Object.entries(allModels)) {
+        modelCache.set(`1.21.4:${normalizeModelId(rawId)}`, model);
+      }
+      allModelsLoaded.add('1.21.4');
 
-    const entries: MinecraftBlockCatalogEntry[] = [];
-    for (const [rawId, model] of Object.entries(allModels)) {
-      const id = normalizeModelId(rawId);
-      if (!isCubicCatalogModel(id, model)) continue;
-      entries.push({
-        id,
-        name: formatMinecraftBlockName(id),
-        previewTexture: extractPreviewTextureFromTextures(model.textures),
-        version: '1.21.4',
-      });
+      const entries: MinecraftBlockCatalogEntry[] = [];
+      for (const [rawId, model] of Object.entries(allModels)) {
+        const id = normalizeModelId(rawId);
+        if (!isCubicCatalogModel(id, model)) continue;
+        entries.push({
+          id,
+          name: formatMinecraftBlockName(id),
+          previewTexture: extractPreviewTextureFromTextures(model.textures),
+          version: '1.21.4',
+        });
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      catalogCache.set('1.21.4', entries);
+      return entries;
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    catalogCache.set('1.21.4', entries);
+
+    const entries: MinecraftBlockCatalogEntry[] = LEGACY_CURATED_BLOCKS.filter((item) =>
+      version === '1.12.2' ? true : item.availableIn189,
+    )
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        previewTexture:
+          version === '1.8.9' && item.previewTexture189
+            ? item.previewTexture189
+            : item.previewTexture112,
+        version,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    catalogCache.set(version, entries);
     return entries;
-  }
+  })().finally(() => {
+    catalogInflight.delete(version);
+  });
 
-  const entries: MinecraftBlockCatalogEntry[] = LEGACY_CURATED_BLOCKS.filter((item) =>
-    version === '1.12.2' ? true : item.availableIn189,
-  )
-    .map((item) => ({
-      id: item.id,
-      name: item.name,
-      previewTexture:
-        version === '1.8.9' && item.previewTexture189
-          ? item.previewTexture189
-          : item.previewTexture112,
-      version,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  catalogCache.set(version, entries);
-  return entries;
+  catalogInflight.set(version, promise);
+  return promise;
 }
 
 async function loadTextureRgbaBrowser(url: string): Promise<RgbaBuffer> {
   if (typeof Image === 'undefined' || typeof document === 'undefined') {
     throw new Error('DOM Image/Canvas unavailable for CDN PNG decoding');
   }
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.crossOrigin = 'anonymous';
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error(`Failed to load Minecraft texture: ${url}`));
-    el.src = url;
-  });
-  const isAnimatedStrip =
-    img.naturalWidth > 0 &&
-    img.naturalHeight > img.naturalWidth &&
-    img.naturalHeight % img.naturalWidth === 0;
-  const frameWidth = img.naturalWidth;
-  const frameHeight = isAnimatedStrip ? img.naturalWidth : img.naturalHeight;
-  const canvas = document.createElement('canvas');
-  canvas.width = frameWidth;
-  canvas.height = frameHeight;
+  const bytes = await fetchCachedBinary(url, 15000);
+  const blob = new Blob([bytes], { type: 'image/png' });
+  const objectUrl = URL.createObjectURL(blob);
   try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Unable to acquire 2D canvas context');
-    ctx.drawImage(img, 0, 0, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
-    const imageData = ctx.getImageData(0, 0, frameWidth, frameHeight);
-    return {
-      width: frameWidth,
-      height: frameHeight,
-      data: new Uint8ClampedArray(imageData.data),
-    };
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to load Minecraft texture: ${url}`));
+      el.src = objectUrl;
+    });
+    const isAnimatedStrip =
+      img.naturalWidth > 0 &&
+      img.naturalHeight > img.naturalWidth &&
+      img.naturalHeight % img.naturalWidth === 0;
+    const frameWidth = img.naturalWidth;
+    const frameHeight = isAnimatedStrip ? img.naturalWidth : img.naturalHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = frameWidth;
+    canvas.height = frameHeight;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Unable to acquire 2D canvas context');
+      ctx.drawImage(img, 0, 0, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+      const imageData = ctx.getImageData(0, 0, frameWidth, frameHeight);
+      return {
+        width: frameWidth,
+        height: frameHeight,
+        data: new Uint8ClampedArray(imageData.data),
+      };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   } finally {
-    canvas.width = 0;
-    canvas.height = 0;
+    URL.revokeObjectURL(objectUrl);
   }
 }
 
@@ -1373,11 +1414,20 @@ export async function fetchMinecraftTextureRgba(
   const key = `${version}:${clean}`;
   const cached = textureBufferCache.get(key);
   if (cached) return cached;
+  const inflight = textureInflight.get(key);
+  if (inflight) return inflight;
 
-  const buf = await loader(getMinecraftTexturePreviewUrl(clean, version));
-  const frame = normalizeMinecraftTextureFrame(buf);
-  textureBufferCache.set(key, frame);
-  return frame;
+  const promise = (async () => {
+    const buf = await loader(getMinecraftTexturePreviewUrl(clean, version));
+    const frame = normalizeMinecraftTextureFrame(buf);
+    textureBufferCache.set(key, frame);
+    return frame;
+  })().finally(() => {
+    textureInflight.delete(key);
+  });
+
+  textureInflight.set(key, promise);
+  return promise;
 }
 
 /**
@@ -1385,11 +1435,30 @@ export async function fetchMinecraftTextureRgba(
  * applies biome tinting, overlay compositing, thematic translucent backing, and
  * PhotoBomb3D cube orientation, and returns 6 crisp pixel-art RGBA faces.
  */
+// Common structural parents fetched speculatively in parallel for legacy versions
+// (their jsDelivr trees have no bundled _all.json). In-flight dedup shares any fetch
+// with the actual resolve chain so no request is issued twice.
+const LEGACY_COMMON_PARENT_MODELS = [
+  'block/cube',
+  'block/cube_all',
+  'block/cube_column',
+  'block/cube_bottom_top',
+  'block/orientable',
+] as const;
+
+function prefetchLegacyStructuralParents(version: MinecraftVersion): void {
+  if (version === '1.21.4') return;
+  void Promise.allSettled(
+    LEGACY_COMMON_PARENT_MODELS.map((parentId) => fetchMinecraftModel(parentId, version)),
+  );
+}
+
 export async function loadMinecraftBlockFaces(
   blockId: string,
   version: MinecraftVersion,
   faceSize = 256,
 ): Promise<CubeTextureFaces> {
+  prefetchLegacyStructuralParents(version);
   const resolved = await resolveModelTextures(
     blockId,
     (id) => fetchMinecraftModel(id, version),
@@ -1423,4 +1492,47 @@ export async function loadMinecraftBlockFaces(
     );
   }
   return faces;
+}
+
+
+/**
+ * Lazily warms the persistent cache with the block catalog, resolved parent models,
+ * preview textures, and block face textures for all featured blocks. Call during
+ * browser idle time after the first frame has rendered.
+ */
+export async function warmFeaturedMinecraftAssets(
+  version: MinecraftVersion = '1.21.4',
+): Promise<void> {
+  if (warmedFeaturedVersions.has(version)) return;
+  warmedFeaturedVersions.add(version);
+
+  try {
+    // Kick off the catalog/model index once; all block loads share this request.
+    if (version === '1.21.4') {
+      void fetchMinecraftBlockCatalog(version).catch(() => undefined);
+    }
+
+    await Promise.allSettled(
+      FEATURED_MINECRAFT_BLOCKS.map(async (item) => {
+        const modelId = item.models[version];
+        if (!modelId) return;
+        const resolved = await resolveModelTextures(modelId, (id) =>
+          fetchMinecraftModel(id, version),
+        );
+        const textureNames = new Set<string>();
+        for (const layers of Object.values(resolved.cubeFaces)) {
+          for (const layer of layers) textureNames.add(layer.texture);
+        }
+        const preview = item.previewTextures[version];
+        if (preview) textureNames.add(normalizeTexturePath(preview));
+        await Promise.allSettled(
+          [...textureNames].map((textureName) =>
+            fetchMinecraftTextureRgba(textureName, version),
+          ),
+        );
+      }),
+    );
+  } catch {
+    // Prefetch is best-effort; normal loads retry cleanly.
+  }
 }
